@@ -14,7 +14,8 @@
 static const char ver[] __attribute__((used)) = "$VER: gvstat 1.1 (3.11.2026) GVPSCSI";
 
 struct GVStats { ULONG cmds, isr_calls, isr_ours, bsy_spins, waits, bounced, timeouts, romstep, rommounted,
-                 romnode_type, romnode_name, romnode_addr, open1_type, open1_name, scan_nodes, scan_startup, scan_dev; };
+                 romnode_type, romnode_name, romnode_addr, open1_type, open1_name, scan_nodes, scan_startup, scan_dev,
+                 romfs; };
 
 int main(void)
 {
@@ -44,8 +45,10 @@ int main(void)
                    (unsigned long)st.romnode_addr, (unsigned long)st.romnode_type, (unsigned long)st.romnode_name,
                    (unsigned long)st.open1_type, (unsigned long)st.open1_name);
         if (io->io_Actual == sizeof(st))
-            printf("ROM scan: %lu node(s); first: dn_Startup $%08lx device BSTR starts $%08lx\n",
-                   (unsigned long)st.scan_nodes, (unsigned long)st.scan_startup, (unsigned long)st.scan_dev);
+            printf("ROM scan: %lu node(s); first: dn_Startup $%08lx device BSTR starts $%08lx; "
+                   "file system(s) loaded from RDBs: %lu\n",
+                   (unsigned long)st.scan_nodes, (unsigned long)st.scan_startup, (unsigned long)st.scan_dev,
+                   (unsigned long)st.romfs);
         CloseDevice((struct IORequest *)io);
     }
     if (io) DeleteIORequest((struct IORequest *)io);

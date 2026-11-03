@@ -31,6 +31,7 @@ DosName:
         .set    _LVOFindResident, -96
         .set    _LVOAllocMem, -198
         .set    _LVOFindName, -276
+        .set    _LVOCacheClearU, -636
 
 | DiagPoint - a0 = board, a2 = this copy in RAM, a3 = ConfigDev, a6 = ExecBase.
 | d0 = 1 when the device is there. An emulated A530 shows two Series II
@@ -53,6 +54,7 @@ DiagPoint:
         beq.s   DiagFail
         move.l  d0,d2               | the seglist (BPTR)
         move.l  d0,cd_Unused+4(a3)
+        jsr     _LVOCacheClearU(a6) | code written through the data cache
         moveq   #2,d0
         move.l  d0,cd_Unused(a3)    | 2: loaded
         move.l  d2,d0

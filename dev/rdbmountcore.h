@@ -8,9 +8,13 @@
  * that is newer or the only one - loaded and added to the resource, as the
  * boot ROM does for boot drives. A DOS\x partition with neither gets the
  * ROM FFS; any other type with neither is not mounted.
- * Include after defining RM_PRINTF (may be empty for ROM use).
+ * Include after defining RM_PRINTF (may be empty for ROM use) and,
+ * optionally, RM_FS_LOADED() (called when an RDB file system was loaded).
  * Caller supplies SysBase/DOSBase/ExpansionBase. Pure stack/heap state.
  */
+#ifndef RM_FS_LOADED
+#define RM_FS_LOADED()
+#endif
 #include <exec/memory.h>
 #include <exec/io.h>
 #include <devices/trackdisk.h>
@@ -74,21 +78,160 @@ static struct FileSysEntry *rm_fs_find(struct ExecBase *SysBase, ULONG dostype)
     return best;
 }
 
+/* FileSystem.resource, made here when there is none yet: at ROM boot the
+ * first disk driver creates it (as scsi.device does); the ROM file systems
+ * join it later. NULL when it can't be made. */
+static struct FileSysResource *rm_fsr(struct ExecBase *SysBase, const char *creator)
+{
+    struct FileSysResource *fsr = OpenResource((STRPTR)FSRNAME);
+    static const char nm[] = FSRNAME;
+    char *d;
+    int k;
+
+    if (fsr) return fsr;
+    if (!(fsr = AllocMem(sizeof(*fsr) + sizeof(nm), MEMF_PUBLIC | MEMF_CLEAR))) return NULL;
+    d = (char *)(fsr + 1);
+    for (k = 0; nm[k]; k++) d[k] = nm[k];
+    fsr->fsr_Node.ln_Type = NT_RESOURCE;
+    fsr->fsr_Node.ln_Name = d;
+    fsr->fsr_Creator = (char *)creator;
+    fsr->fsr_FileSysEntries.lh_Head = (struct Node *)&fsr->fsr_FileSysEntries.lh_Tail;
+    fsr->fsr_FileSysEntries.lh_Tail = NULL;
+    fsr->fsr_FileSysEntries.lh_TailPred = (struct Node *)&fsr->fsr_FileSysEntries.lh_Head;
+    AddResource(fsr);
+    return fsr;
+}
+
+static void rm_poke(UBYTE *at, ULONG v) { at[0] = v >> 24; at[1] = v >> 16; at[2] = v >> 8; at[3] = v; }
+
+/* A seglist from a hunk image in memory - dos's LoadSeg needs a file and
+ * dos itself, neither there at ROM boot. CODE/DATA/BSS hunks with their
+ * memory flags, RELOC32 and the 16-bit RELOC32 forms; NAME, SYMBOL and
+ * DEBUG are skipped. Each segment is UnLoadSeg-shaped (size, BPTR next,
+ * code). 0 on anything unexpected, with everything freed. */
+#define RM_MAXHUNKS 16
+static BPTR rm_loadseg(struct ExecBase *SysBase, const UBYTE *img, ULONG len)
+{
+    ULONG *seg[RM_MAXHUNKS];
+    ULONG p, n, i, h = 0, t, w;
+
+    if (len < 32 || rm_long(img) != 0x3F3) return 0;
+    p = 4;
+    while (p + 4 <= len && (w = rm_long(img + p)) != 0) p += 4 + w * 4;   /* resident library names */
+    p += 4;
+    if (p + 12 > len) return 0;
+    n = rm_long(img + p);
+    if (n == 0 || n > RM_MAXHUNKS || rm_long(img + p + 4) != 0 || rm_long(img + p + 8) != n - 1) return 0;
+    p += 12;
+    if (p + n * 4 > len) return 0;
+    for (i = 0; i < n; i++) seg[i] = NULL;
+    for (i = 0; i < n; i++) {
+        ULONG s = rm_long(img + p), flags = MEMF_PUBLIC;
+        p += 4;
+        if ((s >> 30) == 1) flags |= MEMF_CHIP;
+        else if ((s >> 30) == 2) flags |= MEMF_FAST;
+        else if ((s >> 30) == 3) { if (p + 4 > len) goto fail; flags |= rm_long(img + p); p += 4; }
+        s &= 0x3fffffff;
+        if (!(seg[i] = AllocMem(s * 4 + 8, flags | MEMF_CLEAR))) goto fail;
+        seg[i][0] = s * 4 + 8;
+    }
+    while (h < n && p + 4 <= len) {
+        t = rm_long(img + p) & 0x3fffffff;
+        p += 4;
+        switch (t) {
+        case 0x3E9: case 0x3EA:                          /* CODE, DATA */
+            if (p + 4 > len) goto fail;
+            w = rm_long(img + p); p += 4;
+            if (w * 4 > seg[h][0] - 8 || p + w * 4 > len) goto fail;
+            CopyMem((APTR)(img + p), seg[h] + 2, w * 4);
+            p += w * 4;
+            break;
+        case 0x3EB: p += 4; break;                       /* BSS: sized from the header, cleared */
+        case 0x3EC:                                      /* RELOC32 */
+            for (;;) {
+                ULONG c, hk;
+                if (p + 8 > len) goto fail;
+                c = rm_long(img + p); p += 4;
+                if (!c) break;
+                hk = rm_long(img + p); p += 4;
+                if (hk >= n || p + c * 4 > len) goto fail;
+                while (c--) {
+                    ULONG off = rm_long(img + p);
+                    UBYTE *at = (UBYTE *)(seg[h] + 2) + off;
+                    p += 4;
+                    if (off + 4 > seg[h][0] - 8) goto fail;
+                    rm_poke(at, rm_long(at) + (ULONG)(seg[hk] + 2));
+                }
+            }
+            break;
+        case 0x3F7: case 0x3FC: {                        /* DREL32 (as executables use it) / RELOC32SHORT */
+            ULONG start = p;
+            for (;;) {
+                ULONG c, hk;
+                if (p + 4 > len) goto fail;
+                c = ((ULONG)img[p] << 8) | img[p + 1]; p += 2;
+                if (!c) break;
+                hk = ((ULONG)img[p] << 8) | img[p + 1]; p += 2;
+                if (hk >= n || p + c * 2 > len) goto fail;
+                while (c--) {
+                    ULONG off = ((ULONG)img[p] << 8) | img[p + 1];
+                    UBYTE *at = (UBYTE *)(seg[h] + 2) + off;
+                    p += 2;
+                    if (off + 4 > seg[h][0] - 8) goto fail;
+                    rm_poke(at, rm_long(at) + (ULONG)(seg[hk] + 2));
+                }
+            }
+            if ((p - start) & 2) p += 2;
+            break;
+        }
+        case 0x3F0:                                      /* SYMBOL */
+            for (;;) {
+                if (p + 4 > len) goto fail;
+                w = rm_long(img + p) & 0xffffff; p += 4;
+                if (!w) break;
+                p += w * 4 + 4;
+            }
+            break;
+        case 0x3E8: case 0x3F1:                          /* NAME, DEBUG */
+            if (p + 4 > len) goto fail;
+            w = rm_long(img + p); p += 4 + w * 4;
+            break;
+        case 0x3F2: h++; break;                          /* END */
+        default: goto fail;
+        }
+    }
+    if (h != n) goto fail;
+    for (i = 0; i + 1 < n; i++) seg[i][1] = MKBADDR(seg[i + 1] + 1);
+    CacheClearU();                                   /* code written through the data cache */
+    return MKBADDR(seg[0] + 1);
+fail:
+    for (i = 0; i < n; i++) if (seg[i]) FreeMem(seg[i], seg[i][0]);
+    return 0;
+}
+
+static void rm_unloadseg(struct ExecBase *SysBase, BPTR seg)
+{
+    while (seg) {
+        ULONG *s = (ULONG *)BADDR(seg) - 1;
+        seg = (BPTR)s[1];
+        FreeMem(s, s[0]);
+    }
+}
+
 /* The RDB's file system for dostype (FSHD list from block fshd): when the
- * resource has none, or an older one, its LSEG blocks are loaded (through a
- * file in T:, for LoadSeg) and added to FileSystem.resource. buf is a free
- * block-sized buffer. Returns the entry to use, or what the resource had. */
-static struct FileSysEntry *rm_fs_rdb(struct ExecBase *SysBase, struct DosLibrary *DOSBase,
+ * resource has none, or an older one, its LSEG blocks are loaded and added
+ * to FileSystem.resource (made if need be, in creator's name). buf is a
+ * free block-sized buffer. Returns the entry to use, or what the resource had. */
+static struct FileSysEntry *rm_fs_rdb(struct ExecBase *SysBase, const char *creator,
                                       struct IOStdReq *io, UBYTE *buf, ULONG blocksize,
                                       ULONG fshd, ULONG dostype, struct FileSysEntry *have)
 {
     struct FileSysResource *fsr;
     struct FileSysEntry *fse;
-    ULONG i, n, lseg, len = 0, k;
+    ULONG i, n, lseg, first, len = 0, size = 0, k;
     UBYTE *code = NULL, hdr[84];
-    BPTR seg, fh;
+    BPTR seg;
 
-    if (!DOSBase) return have;                          /* no dos yet (the ROM at boot): nothing can be loaded */
     for (i = 0; fshd != 0xFFFFFFFF && i < 16; i++, fshd = rm_long(buf + 16)) {
         if (rm_read(SysBase, io, buf, fshd, blocksize) != 0 || rm_long(buf) != FSHD_ID)
             return have;
@@ -100,38 +243,39 @@ static struct FileSysEntry *rm_fs_rdb(struct ExecBase *SysBase, struct DosLibrar
     if (have && have->fse_Version >= rm_long(buf + 36))
         return have;                                    /* the loaded one is as new */
     for (k = 0; k < 84; k++) hdr[k] = buf[k];           /* DosType .. GlobalVec */
-    if (!(code = AllocMem(RM_MAXFS, MEMF_PUBLIC)))
-        return have;
-    for (lseg = rm_long(buf + 72), n = 0; lseg != 0xFFFFFFFF && n < RM_MAXFS / 256; n++) {
-        ULONG longs;
-        if (rm_read(SysBase, io, buf, lseg, blocksize) != 0 || rm_long(buf) != LSEG_ID) break;
-        longs = rm_long(buf + 4);                       /* lsb_SummedLongs: 5 of header */
-        if (longs < 5 || longs * 4 > blocksize || len + (longs - 5) * 4 > RM_MAXFS) break;
-        for (k = 0; k < (longs - 5) * 4; k++) code[len + k] = buf[20 + k];
-        len += (longs - 5) * 4;
-        lseg = rm_long(buf + 16);
+    first = rm_long(buf + 72);
+    /* two passes over the LSEG chain: its length, then the copy (a buffer
+     * of the exact size: the ROM may run on a small machine) */
+    for (;;) {
+        for (lseg = first, n = 0; lseg != 0xFFFFFFFF && n < RM_MAXFS / 256; n++) {
+            ULONG longs;
+            if (rm_read(SysBase, io, buf, lseg, blocksize) != 0 || rm_long(buf) != LSEG_ID) break;
+            longs = rm_long(buf + 4);                   /* lsb_SummedLongs: 5 of header */
+            if (longs < 5 || longs * 4 > blocksize || len + (longs - 5) * 4 > RM_MAXFS) break;
+            if (code) for (k = 0; k < (longs - 5) * 4; k++) code[len + k] = buf[20 + k];
+            len += (longs - 5) * 4;
+            lseg = rm_long(buf + 16);
+        }
+        if (lseg != 0xFFFFFFFF || !len || (code && len != size)) {   /* a broken chain: don't load half */
+            RM_PRINTF("  the RDB's file system $%08lx: its LSEG blocks could not be read\n", (unsigned long)dostype);
+            if (code) FreeMem(code, size);
+            return have;
+        }
+        if (code) break;
+        if (!(code = AllocMem(size = len, MEMF_PUBLIC)))
+            return have;
+        len = 0;
     }
-    if (lseg != 0xFFFFFFFF || !len) {                   /* a broken chain: don't load half */
-        RM_PRINTF("  the RDB's file system $%08lx: its LSEG blocks could not be read\n", (unsigned long)dostype);
-        FreeMem(code, RM_MAXFS);
-        return have;
-    }
-    seg = 0;
-    if ((fh = Open((STRPTR)"T:RDBMount.fs", MODE_NEWFILE))) {
-        LONG w = Write(fh, code, len);
-        Close(fh);
-        if (w == (LONG)len) seg = LoadSeg((STRPTR)"T:RDBMount.fs");
-        DeleteFile((STRPTR)"T:RDBMount.fs");
-    }
-    FreeMem(code, RM_MAXFS);
+    seg = rm_loadseg(SysBase, code, len);
+    FreeMem(code, size);
     if (!seg) {
-        RM_PRINTF("  the RDB's file system $%08lx: LoadSeg failed\n", (unsigned long)dostype);
+        RM_PRINTF("  the RDB's file system $%08lx: not a loadable hunk file\n", (unsigned long)dostype);
         return have;
     }
     /* the entry outlives this program: its name lives in the same allocation */
-    if (!(fsr = OpenResource((STRPTR)FSRNAME)) ||
+    if (!(fsr = rm_fsr(SysBase, creator)) ||
         !(fse = AllocMem(sizeof(*fse) + 16, MEMF_PUBLIC | MEMF_CLEAR))) {
-        UnLoadSeg(seg);
+        rm_unloadseg(SysBase, seg);
         return have;
     }
     fse->fse_DosType    = rm_long(hdr + 32);
@@ -155,6 +299,7 @@ static struct FileSysEntry *rm_fs_rdb(struct ExecBase *SysBase, struct DosLibrar
     Forbid();
     AddHead(&fsr->fsr_FileSysEntries, &fse->fse_Node);
     Permit();
+    RM_FS_LOADED();
     RM_PRINTF("  loaded the RDB's file system $%08lx, version %lu.%lu (%lu bytes)\n", (unsigned long)fse->fse_DosType,
               (unsigned long)(fse->fse_Version >> 16), (unsigned long)(fse->fse_Version & 0xffff), (unsigned long)len);
     return fse;
@@ -270,7 +415,7 @@ static LONG rm_mount_unit(struct ExecBase *SysBase, struct DosLibrary *DOSBase,
                 {
                     ULONG dostype = tabsize >= 16 ? packet[4 + 16] : 0x444f5300;
                     struct FileSysEntry *fse = rm_fs_find(SysBase, dostype);
-                    fse = rm_fs_rdb(SysBase, DOSBase, io, buf, blocksize, fshdlist, dostype, fse);
+                    fse = rm_fs_rdb(SysBase, devname, io, buf, blocksize, fshdlist, dostype, fse);
                     node = NULL;
                     if (!fse && (dostype & 0xffffff00) != 0x444f5300) {
                         RM_PRINTF("  %s: no file system for its type $%08lx (not in the RDB, not loaded) - not mounted\n",

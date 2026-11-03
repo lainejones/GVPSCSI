@@ -159,6 +159,7 @@ struct GVStats {
     ULONG scan_nodes;       /* what the scan at the end of the ROM's mount saw: nodes on the list, */
     ULONG scan_startup;     /* the first one's dn_Startup, and */
     ULONG scan_dev;         /* the first 4 bytes of its device name BSTR */
+    ULONG romfs;            /* file systems loaded from RDBs at ROM boot */
 };
 static struct BootNode *rom_bn;
 static struct GVStats stats;
@@ -1254,9 +1255,10 @@ LONG gv_abortio(REG(a1, struct IOStdReq *io), REG(a6, struct Device *dev))
 /* The ROM's boot-time mount, called by rom/diag.S through the device
  * structure right after Init: every drive's RDB partitions go on the boot
  * list, with polled I/O and no task (exec may not Wait() yet). A file
- * system carried in an RDB can't be loaded without dos: that partition
- * waits for RDBMount in User-Startup. */
+ * system the RDB carries (PFS3, say) is loaded from its LSEG blocks and
+ * put in FileSystem.resource, which we create if we are first. */
 #define RM_PRINTF(...)
+#define RM_FS_LOADED() stats.romfs++
 #include "rdbmountcore.h"
 
 struct GVDevice { struct Device dd; void (*rommount)(struct ConfigDev *cd); };
