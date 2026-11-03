@@ -104,3 +104,32 @@ a DMA-reachable buffer takes the fast path too (PFS3's PDS mode, HDToolBox
 reads), so a PDS\3 partition is as fast as a PFS\1 one. A command that
 ends with CHECK CONDITION is handed to the task and redone there, which
 gives the program its sense data (flysuite: 9 of 5,303 such commands).
+
+## The real A500, GVP 4.15, 2026-11-03
+
+A500 + A530 (68EC030 @ 40 MHz), SCSI bus at 14 MHz, BlueSCSI v2 (Pico W)
+with the 8 GB HD1 image, PFS3 19.2 (PDS\3 direct SCSI), gvbench unit 1,
+files in DH1:GVPbench. The first numbers from the hardware itself.
+
+| request | read KB/s | CPU free |
+|---|---|---|
+| 512 | 55 | 59% |
+| 4 KB | 369 | 51% |
+| 16 KB | 830 | 37% |
+| 64 KB | 1458 | 16% |
+| 256 KB | 2136 | 1% |
+
+| PFS3 files | 4.15 |
+|---|---|
+| write 4 MB | 1314 KB/s |
+| read 4 MB | 1463 KB/s |
+| create / read / delete 200 x 4 KB | 32 / 43 / 80 per s |
+
+Two things the emulator could not show. A command costs about 9 ms on
+the BlueSCSI whatever its size (512 B = 55 KB/s), so per-command driver
+overhead - task switches, the fast path - is in the noise there; the
+transfer rate tops out at 2.1 MB/s. And 4.15 leaves LESS CPU the bigger
+the request (1% free at 256 KB): it busy-waits while the DMA runs. Our
+driver sleeps on the board's interrupt, so the same test should leave the
+CPU mostly free - if INT2 works on the real card, which is the first thing
+to look at after the burn (gvstat: INT2 calls vs commands).
