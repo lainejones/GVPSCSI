@@ -36,6 +36,8 @@
 #include <libraries/configvars.h>
 #include <proto/exec.h>
 #include <proto/expansion.h>
+#include <dos/dosextens.h>
+#include <proto/dos.h>           /* rdbmountcore.h; the ROM's mount passes DOSBase NULL */
 
 #define REG(r, decl) register decl __asm(#r)
 
@@ -147,6 +149,8 @@ struct GVStats {
     ULONG waits;            /* Wait() calls in wait_int */
     ULONG bounced;          /* commands through the bounce buffer */
     ULONG timeouts;
+    ULONG romstep;          /* how far the ROM's boot-time mount got (gv_rommount) */
+    ULONG rommounted;       /* partitions it put on the boot list */
 };
 static struct GVStats stats;
 
@@ -170,7 +174,9 @@ static volatile UWORD cntr_cur;     /* CNTR as it is now (the direction during a
 static ULONG ticks;                 /* POLL_SECS periods since the task started */
 static UBYTE copyback, caches;      /* a 68040/060; a 68020 or up */
 static ULONG absent_at[7];          /* ticks + 1 when an id did not answer; 0 = not marked */
-static UBYTE noboard;               /* the task found no board: don't try again */
+static UBYTE noboard;               /* no board: don't look again */
+static UBYTE board_ready;           /* the board found and its chip reset */
+static UBYTE romboot;               /* the ROM's mount at boot: no task, polled I/O */
 
 extern void gv_isr(void);
 
@@ -316,10 +322,17 @@ static int find_board(void)
     return 1;
 }
 
-static int board_up(void)
+/* the board and its chip, interrupts off (the ROM's boot-time mount runs so;
+ * the task turns them on in board_up) */
+static int board_init(struct ConfigDev *cd)
 {
     ULONG n;
-    if (!find_board()) { noboard = 1; return 0; }
+    if (board_ready) return 1;
+    if (cd) {                       /* the ROM's diag: its own board, not yet on expansion's list */
+        gb = (volatile UBYTE *)cd->cd_BoardAddr;
+        if (!wd_there()) { gb = NULL; return 0; }
+        board = cd;
+    } else if (!find_board()) { noboard = 1; return 0; }
     /* the DMA controller's wake-up, as Linux's gvp11 driver does it (the
      * register names are its too). The BANK register is left alone: on an
      * A530 its low bits hold the MapROM setting (WinUAE's cpuboard_gvpmaprom),
@@ -329,6 +342,17 @@ static int board_up(void)
     SECRET3 = 15;
     for (n = 0; (CNTR & CNTR_BUSY) && n < 100000; n++) ;
     CNTR = 0;
+    cntr_on = cntr_cur = 0;
+    if (!wd_reset()) { gb = NULL; return 0; }   /* the chip did not answer its reset: not usable */
+    board->cd_Driver = gvdev;
+    board->cd_Flags &= ~CDF_CONFIGME;
+    board_ready = 1;
+    return 1;
+}
+
+static int board_up(void)
+{
+    if (!board_init(NULL)) return 0;
     isr.is_Node.ln_Type = NT_INTERRUPT;
     isr.is_Node.ln_Pri = 0;
     isr.is_Node.ln_Name = (char *)gv_devname;
@@ -336,14 +360,6 @@ static int board_up(void)
     AddIntServer(INTB_PORTS, &isr);
     cntr_on = cntr_cur = CNTR_INTEN;
     CNTR = cntr_on;
-    if (!wd_reset()) {              /* the chip did not answer its reset: not usable */
-        CNTR = 0;
-        RemIntServer(INTB_PORTS, &isr);
-        gb = NULL;
-        return 0;
-    }
-    board->cd_Driver = gvdev;
-    board->cd_Flags &= ~CDF_CONFIGME;
     return 1;
 }
 
@@ -351,9 +367,11 @@ static void board_down(void)
 {
     if (!gb) return;
     CNTR = 0;
+    cntr_on = cntr_cur = 0;
     RemIntServer(INTB_PORTS, &isr);
     board->cd_Driver = NULL;
     gb = NULL;
+    board_ready = 0;
 }
 
 /* ---- one SCSI command --------------------------------------------------- */
@@ -393,6 +411,18 @@ static UBYTE wait_int(ULONG secs)
 {
     ULONG t0 = wd_secs;
     UBYTE c;
+    if (!task) {
+        /* no driver task (the ROM's mount at boot): poll the chip, one CIA
+         * read (~1.4 us) per look */
+        ULONG n = secs * 700000UL;
+        while (n--) {
+            if (irq_new) { irq_new = 0; return irq_csr; }
+            if (SASR & ASR_INT) return wd_r(WD_STATUS);
+            (void)*(volatile UBYTE *)0xBFE001UL;
+        }
+        stats.timeouts++;
+        return CSR_NONE;
+    }
     for (;;) {
         Disable();
         if (irq_new) { irq_new = 0; c = irq_csr; Enable(); return c; }
@@ -955,8 +985,8 @@ static void task_main(void)
     port = sig >= 0 && isig >= 0 ? (struct MsgPort *)AllocMem(sizeof(struct MsgPort), MEMF_PUBLIC | MEMF_CLEAR) : NULL;
     mport = port ? CreateMsgPort() : NULL;
     tmo = mport ? (struct timerequest *)CreateIORequest(mport, sizeof(*tmo)) : NULL;
-    bounce = tmo ? AllocMem(BOUNCE_ALLOC, MEMF_24BITDMA | MEMF_PUBLIC) : NULL;
-    if (bounce) topen = OpenDevice((STRPTR)"timer.device", UNIT_VBLANK, (struct IORequest *)tmo, 0);
+    if (tmo && !bounce) bounce = AllocMem(BOUNCE_ALLOC, MEMF_24BITDMA | MEMF_PUBLIC);    /* kept for good */
+    if (tmo && bounce) topen = OpenDevice((STRPTR)"timer.device", UNIT_VBLANK, (struct IORequest *)tmo, 0);
     if (topen == 0) {
         port->mp_Node.ln_Type = NT_MSGPORT;
         port->mp_Flags = PA_SIGNAL;
@@ -991,7 +1021,6 @@ static void task_main(void)
         /* no board (or no memory): everything goes again and the task ends */
         task = NULL;
         if (topen == 0) CloseDevice((struct IORequest *)tmo);
-        if (bounce) { FreeMem(bounce, BOUNCE_ALLOC); bounce = NULL; }
         if (tmo) DeleteIORequest((struct IORequest *)tmo);
         if (mport) DeleteMsgPort(mport);
         if (port) FreeMem(port, sizeof(struct MsgPort));
@@ -1023,7 +1052,6 @@ static void task_main(void)
                 CloseDevice((struct IORequest *)tmo);
                 DeleteIORequest((struct IORequest *)tmo);
                 DeleteMsgPort(mport);
-                FreeMem(bounce, BOUNCE_ALLOC);
                 Forbid();
                 cmdport = NULL;
                 task = NULL;
@@ -1104,7 +1132,7 @@ void gv_open(REG(a1, struct IOStdReq *io), REG(d0, ULONG unitnum), REG(d1, ULONG
     dev->dd_Library.lib_OpenCnt++;          /* no expunge while we may Wait() */
     ObtainSemaphore(&openlock);
     io->io_Error = IOERR_OPENFAIL;
-    if (!start_task()) goto out;
+    if (!romboot && !start_task()) goto out;
     io->io_Error = TDERR_BadUnitNum;
     if (id > 6 || lun > 7) goto out;
     if (!(un = units[unitnum])) {
@@ -1112,7 +1140,7 @@ void gv_open(REG(a1, struct IOStdReq *io), REG(d0, ULONG unitnum), REG(d1, ULONG
         memset(&p, 0, sizeof(p));
         p.io_Command = GV_PROBE;
         p.io_Offset = unitnum;
-        to_task(&p);
+        if (romboot) probe(&p); else to_task(&p);
         if (!(un = p.io_Data)) goto out;
     }
     un->u.unit_OpenCnt++;
@@ -1205,6 +1233,39 @@ LONG gv_abortio(REG(a1, struct IOStdReq *io), REG(a6, struct Device *dev))
     return 0;
 }
 
+/* The ROM's boot-time mount, called by rom/diag.S through the device
+ * structure right after Init: every drive's RDB partitions go on the boot
+ * list, with polled I/O and no task (exec may not Wait() yet). A file
+ * system carried in an RDB can't be loaded without dos: that partition
+ * waits for RDBMount in User-Startup. */
+#define RM_PRINTF(...)
+#include "rdbmountcore.h"
+
+struct GVDevice { struct Device dd; void (*rommount)(struct ConfigDev *cd); };
+
+static void gv_rommount(struct ConfigDev *cd)
+{
+    struct ExpansionBase *ExpansionBase;
+    int id;
+    romboot = 1;
+    stats.romstep = 1;
+    if (!bounce) bounce = AllocMem(BOUNCE_ALLOC, MEMF_24BITDMA | MEMF_PUBLIC);
+    if (bounce) stats.romstep = 2;
+    if (bounce && board_init(cd)) stats.romstep = 3;
+    if (stats.romstep == 3 &&
+        (ExpansionBase = (struct ExpansionBase *)OpenLibrary((STRPTR)"expansion.library", 36))) {
+        stats.romstep = 4;
+        for (id = 0; id <= 6; id++) {
+            LONG r = rm_mount_unit(SysBase, NULL, ExpansionBase, gv_devname, id, FALSE, NULL);
+            if (r > 0) stats.rommounted += r;
+        }
+        stats.romstep = 5;
+        CloseLibrary((struct Library *)ExpansionBase);
+    }
+    romboot = 0;
+    memset(absent_at, 0, sizeof(absent_at));
+}
+
 static const APTR vectors[] = {
     (APTR)gv_open, (APTR)gv_close, (APTR)gv_expunge, (APTR)gv_null,
     (APTR)gv_beginio, (APTR)gv_abortio, (APTR)-1
@@ -1218,8 +1279,9 @@ struct Device *gv_init(REG(d0, BPTR seg))
     if (SysBase->LibNode.lib_Version < 37) return NULL;     /* CachePreDMA, MEMF_24BITDMA */
     copyback = (SysBase->AttnFlags & AFF_68040) != 0;       /* also set on a 68060 */
     caches = (SysBase->AttnFlags & AFF_68020) != 0;
-    dev = (struct Device *)MakeLibrary((APTR)vectors, NULL, NULL, sizeof(struct Device), 0);
+    dev = (struct Device *)MakeLibrary((APTR)vectors, NULL, NULL, sizeof(struct GVDevice), 0);
     if (!dev) return NULL;
+    ((struct GVDevice *)dev)->rommount = gv_rommount;
     seglist = seg;
     InitSemaphore(&openlock);
     dev->dd_Library.lib_Node.ln_Type = NT_DEVICE;

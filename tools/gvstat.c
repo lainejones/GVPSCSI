@@ -11,9 +11,9 @@
 #include <proto/dos.h>
 #include <stdio.h>
 
-static const char ver[] __attribute__((used)) = "$VER: gvstat 1.0 (3.11.2026) GVPSCSI";
+static const char ver[] __attribute__((used)) = "$VER: gvstat 1.1 (3.11.2026) GVPSCSI";
 
-struct GVStats { ULONG cmds, isr_calls, isr_ours, bsy_spins, waits, bounced, timeouts; };
+struct GVStats { ULONG cmds, isr_calls, isr_ours, bsy_spins, waits, bounced, timeouts, romstep, rommounted; };
 
 int main(void)
 {
@@ -32,10 +32,13 @@ int main(void)
         io->io_Data = &st;
         io->io_Length = sizeof(st);
         if (DoIO((struct IORequest *)io) || io->io_Actual != sizeof(st))
-            printf("gvstat: this gvpscsi.device has no counters\n");
+            printf("gvstat: this gvpscsi.device has no counters (or older ones)\n");
         else
-            printf("commands %lu  INT2 calls %lu (ours %lu)  busy polls %lu  waits %lu  bounced %lu  timeouts %lu\n",
-                   st.cmds, st.isr_calls, st.isr_ours, st.bsy_spins, st.waits, st.bounced, st.timeouts);
+            printf("commands %lu  INT2 calls %lu (ours %lu)  busy polls %lu  waits %lu  bounced %lu  timeouts %lu\n"
+                   "ROM mount: step %lu (0 none, 1 entered, 2 buffer, 3 board, 4 expansion, 5 done), %lu partition(s)\n",
+                   (unsigned long)st.cmds, (unsigned long)st.isr_calls, (unsigned long)st.isr_ours,
+                   (unsigned long)st.bsy_spins, (unsigned long)st.waits, (unsigned long)st.bounced,
+                   (unsigned long)st.timeouts, (unsigned long)st.romstep, (unsigned long)st.rommounted);
         CloseDevice((struct IORequest *)io);
     }
     if (io) DeleteIORequest((struct IORequest *)io);
