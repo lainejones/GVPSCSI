@@ -160,6 +160,8 @@ struct GVStats {
     ULONG scan_startup;     /* the first one's dn_Startup, and */
     ULONG scan_dev;         /* the first 4 bytes of its device name BSTR */
     ULONG romfs;            /* file systems loaded from RDBs at ROM boot */
+    ULONG fast;             /* reads/writes finished on the fast path (started in the caller, ended in the ISR) */
+    ULONG fast_fb;          /* ... handed to the task instead (an error, a time-out) */
 };
 static struct BootNode *rom_bn;
 static struct GVStats stats;
@@ -188,7 +190,20 @@ static UBYTE noboard;               /* no board: don't look again */
 static UBYTE board_ready;           /* the board found and its chip reset */
 static UBYTE romboot;               /* the ROM's mount at boot: no task, polled I/O */
 
+/* The fast path: a plain read or write with a buffer the DMA reaches is
+ * started in the caller's context (gv_beginio) and finished in the INT2
+ * server - no driver task, no task switches. Anything but a clean
+ * completion hands the request to the task, which redoes it the slow way
+ * after a chip reset. The task owns the chip while chip_busy. */
+static struct IOStdReq *volatile fast_io;   /* the request in flight on the fast path */
+static ULONG fast_t0, fast_len;
+static UBYTE fast_out;
+static volatile UBYTE chip_busy;    /* the task is in a command */
+static volatile UBYTE need_reset;   /* the fast path left the chip in doubt: reset before the next command */
+#define FAST_SECS 10
+
 extern void gv_isr(void);
+static void dma_stop(void);
 
 void *memcpy(void *d, const void *s, unsigned long n)
 {
@@ -301,15 +316,48 @@ static int wd_there(void)
 
 /* the INT2 server: the board's interrupt pending? Then the chip's status
  * (reading it clears the chip's interrupt) goes to the task. */
+/* the fast path's request goes to the task to be redone the slow way (the
+ * task resets the chip first); from the ISR or the watchdog, under Disable */
+static void fast_fallback(struct IOStdReq *io)
+{
+    dma_stop();
+    need_reset = 1;
+    stats.fast_fb++;
+    PutMsg(cmdport, &io->io_Message);
+    if (task) Signal(task, intmask);         /* a run_cmd waiting for the chip */
+}
+
+/* the chip's interrupt for the fast path's request */
+static void fast_finish(UBYTE csr)
+{
+    struct IOStdReq *io = fast_io;
+    ULONG got = fast_len - wd_tc();
+    int st = -1;
+    if (csr == CSR_DONE) st = wd_r(WD_TARGET_LUN);
+    fast_io = NULL;
+    if (st != 0) { fast_fallback(io); return; }
+    dma_stop();
+    if (!fast_out && caches) CacheClearU();
+    io->io_Actual = got;
+    io->io_Error = got == fast_len ? 0 : TDERR_NotSpecified;
+    stats.fast++;
+    ReplyMsg(&io->io_Message);
+    if (task) Signal(task, intmask);
+}
+
 ULONG gv_isr_c(void)
 {
     stats.isr_calls++;
     if (!(CNTR & CNTR_INTPEND)) return 0;
     stats.isr_ours++;
     if (SASR & ASR_INT) {
-        irq_csr = wd_r(WD_STATUS);
-        irq_new = 1;
-        if (task) Signal(task, intmask);
+        if (fast_io) {
+            fast_finish(wd_r(WD_STATUS));
+        } else {
+            irq_csr = wd_r(WD_STATUS);
+            irq_new = 1;
+            if (task) Signal(task, intmask);
+        }
     }
     CNTR = cntr_cur;                /* and the controller's pending bit */
     return 1;
@@ -410,6 +458,17 @@ static void watchdog(void)
 {
     if (!GetMsg(tmo->tr_node.io_Message.mn_ReplyPort)) return;
     wd_secs++;
+    /* a fast-path request whose interrupt never came: the task takes it
+     * over (abort the chip's command; the slow way then times out properly) */
+    Disable();
+    if (fast_io && wd_secs - fast_t0 > FAST_SECS) {
+        struct IOStdReq *io = fast_io;
+        fast_io = NULL;
+        stats.timeouts++;
+        wd_w(WD_COMMAND, CMD_WD_ABORT);
+        fast_fallback(io);
+    }
+    Enable();
     tmo->tr_node.io_Command = TR_ADDREQUEST;
     tmo->tr_time.tv_secs = 1;
     tmo->tr_time.tv_micro = 0;
@@ -485,6 +544,19 @@ static void set_tc(ULONG n)
     SCMD = (UBYTE)n;
 }
 
+/* the chip for the task: wait for the fast path's request to finish (its
+ * ISR signals us), then reset if the fast path left the chip in doubt */
+static void chip_take(void)
+{
+    for (;;) {
+        Disable();
+        if (!fast_io) { chip_busy = 1; Enable(); break; }
+        Enable();
+        if (task) Wait(intmask); else spin(100);
+    }
+    if (need_reset) { need_reset = 0; wd_reset(); }
+}
+
 /* Returns the status byte, GV_NOTARGET, GV_PHASE or GV_NOMEM. *actual = the
  * bytes that really moved to or from the caller's buffer. */
 static int run_cmd(int id, int lun, const UBYTE *cdb, int cdblen,
@@ -495,6 +567,7 @@ static int run_cmd(int id, int lun, const UBYTE *cdb, int cdblen,
     ULONG drained = 0, got = 0, plen;
 
     *actual = 0;
+    chip_take();
     if (len && (((ULONG)data & 1) || (ULONG)data + len > DMA_LIMIT)) {
         stats.bounced++;
         if (len <= BOUNCE_SIZE) dma = bounce;
@@ -559,6 +632,7 @@ static int run_cmd(int id, int lun, const UBYTE *cdb, int cdblen,
         if (own) FreeMem(dma, len);
     }
     *actual = got;
+    chip_busy = 0;
     DBG({ dbg_s("  -> "); dbg_x((ULONG)st, 8); dbg_s(" got "); dbg_x(got, 8); dbg_s("\r\n"); });
     return st;
 }
@@ -865,7 +939,9 @@ static void perform(struct IOStdReq *io)
     case CMD_RESET:
         /* the chip starts over, and the unit reads its capacity again (the
          * WD33C93 has no SCSI bus reset of its own) */
+        chip_take();
         wd_reset();
+        chip_busy = 0;
         un->bsize = 0;
         io->io_Actual = 0;
         break;
@@ -1070,6 +1146,9 @@ static void task_main(void)
                 ReplyMsg(&io->io_Message);
                 RemTask(NULL);
             }
+            /* a request queued here completes after the fast path's one in
+             * flight (it was started earlier; its ISR signals us) */
+            while (fast_io) Wait(intmask);
             perform(io);
         }
     }
@@ -1205,6 +1284,62 @@ BPTR gv_expunge(REG(a6, struct Device *dev))
 
 ULONG gv_null(void) { return 0; }
 
+/* The fast path's start: a read or write of whole blocks, one command's
+ * worth, into a buffer the DMA reaches, on a fixed disk we know, while the
+ * chip is idle - programmed here in the caller's context; the ISR finishes
+ * it. 0 = not for the fast path (the task takes it). A 68040/060 is left
+ * out: its copyback cache wants CachePostDMA over the buffer, too long for
+ * an interrupt. */
+static int fast_start(struct IOStdReq *io)
+{
+    struct GVUnit *un = (struct GVUnit *)io->io_Unit;
+    ULONG hi = 0, lo = io->io_Offset, len = io->io_Length, lba, nblk, bs, b;
+    UBYTE *data = io->io_Data, cdb[10];
+    int out, sh = 0, i;
+
+    switch (io->io_Command) {
+    case CMD_READ:                                  out = 0; break;
+    case TD_READ64:  case NSCMD_TD_READ64:  hi = io->io_Actual; out = 0; break;
+    case CMD_WRITE:                                 out = 1; break;
+    case TD_WRITE64: case NSCMD_TD_WRITE64: hi = io->io_Actual; out = 1; break;
+    default: return 0;
+    }
+    if (copyback || !cmdport || un->removable || !(bs = un->bsize) || !un->blocks || (bs & (bs - 1)))
+        return 0;
+    if (!len || len % bs || len > CHUNK || ((ULONG)data & 1) || (ULONG)data + len > DMA_LIMIT || lo % bs)
+        return 0;
+    for (b = bs; b > 1; b >>= 1) sh++;
+    if (hi >> sh) return 0;
+    lba = (lo >> sh) | (hi << (32 - sh));
+    nblk = len / bs;
+    if (nblk > 0xffff || lba >= un->blocks || nblk > un->blocks - lba) return 0;
+    cdb[0] = out ? 0x2a : 0x28; cdb[1] = 0;
+    cdb[2] = (UBYTE)(lba >> 24); cdb[3] = (UBYTE)(lba >> 16); cdb[4] = (UBYTE)(lba >> 8); cdb[5] = (UBYTE)lba;
+    cdb[6] = 0; cdb[7] = (UBYTE)(nblk >> 8); cdb[8] = (UBYTE)nblk; cdb[9] = 0;
+    /* only when nothing is queued or running: requests complete in the
+     * order they were given (a flush or an update stays behind the
+     * reads and writes before it) */
+    Disable();
+    if (fast_io || chip_busy || need_reset || cmdport->mp_MsgList.lh_Head->ln_Succ ||
+        (SASR & (ASR_BSY | ASR_CIP))) { Enable(); return 0; }
+    fast_io = io;
+    fast_len = len;
+    fast_out = (UBYTE)out;
+    fast_t0 = wd_secs;
+    dma_go(data, out);
+    wd_w(WD_OWN_ID, 10);
+    for (i = 0; i < 12; i++) wd_w(WD_CDB1 + i, i < 10 ? cdb[i] : 0);
+    wd_w(WD_TARGET_LUN, un->lun);
+    wd_w(WD_DEST_ID, un->id);
+    wd_w(WD_CONTROL, CTL_DMA | CTL_EDI);
+    set_tc(len);
+    stats.cmds++;
+    wd_w(WD_PHASE, 0);
+    wd_w(WD_COMMAND, CMD_SEL_ATN_XFER);
+    Enable();
+    return 1;
+}
+
 void gv_beginio(REG(a1, struct IOStdReq *io), REG(a6, struct Device *dev))
 {
     io->io_Message.mn_Node.ln_Type = NT_MESSAGE;
@@ -1227,6 +1362,7 @@ void gv_beginio(REG(a1, struct IOStdReq *io), REG(a6, struct Device *dev))
         io->io_Flags &= ~IOF_QUICK;         /* it stays with us until TD_REMCHANGEINT */
     if (needs_task(io->io_Command) && cmdport) {
         io->io_Flags &= ~IOF_QUICK;
+        if (fast_start(io)) return;
         PutMsg(cmdport, &io->io_Message);
         return;
     }

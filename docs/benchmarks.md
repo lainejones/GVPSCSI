@@ -62,3 +62,39 @@ from the RDB too). Raw reads repeated for reference, 1.0b3 driver.
 PFS3 reads files at more than twice FFS's rate on this driver (36.5 vs
 15.6 MB/s). The picture is the same as with FFS: throughput 5-10% ahead of
 4.15 across the board, 4.15 keeps more CPU free while waiting.
+
+## The fast path (1.0b4), 2026-11-03
+
+A read or write of whole blocks into a buffer the DMA reaches is now
+started in the caller's context and finished in the INT2 server: no
+driver task in the loop, no task switches. The task keeps everything else
+(odd buffers, 64-bit chunks, errors, probes) and takes over any fast
+request that doesn't complete cleanly. PFS3 partition, same configs.
+
+| request | 4.15 read KB/s | 4.15 CPU free | 1.0b3 | 1.0b4 read KB/s | 1.0b4 CPU free |
+|---|---|---|---|---|---|
+| 512 | 497 | 20% | 568 / 5% | 1037 | 10% |
+| 4 KB | 3505 | 39% | 4184 / 7% | 6788 | 26% |
+| 16 KB | 14906 | 28% | 15168 / 20% | 23994 | 42% |
+| 64 KB | 44806 | 67% | 48837 / 47% | 72874 | 70% |
+| 256 KB | 106545 | 100% | 117077 / 96% | 148857 | 100% |
+
+| PFS3 files | 4.15 | 1.0b3 | 1.0b4 |
+|---|---|---|---|
+| write 4 MB | 15633 KB/s | 15814 KB/s | 17808 KB/s |
+| read 4 MB | 34711 KB/s | 36571 KB/s | 48761 KB/s |
+| create / read / delete 200 x 4 KB | 143 / 194 / 267 /s | 157 / 221 / 323 /s | 172 / 248 / 323 /s |
+
+Twice the throughput of 4.15 on small requests and 1.4-1.6x on big ones,
+with as much or more CPU left over from 16 KB up; only at 512 B and 4 KB
+does 4.15 still leave more CPU free. On the real A530 (about 2 MB/s on
+the 14 MHz bus) the transfer dominates and the gain is the per-command
+overhead, a few percent of a 4 KB read. gvstat counts the fast path:
+51,858 of 53,883 commands in a DriveTests Full run, none handed back.
+
+Ordering: the fast path only starts when nothing is queued to the task or
+running, and the task waits for a fast request in flight before a queued
+one, so requests complete in the order given (devsoak's flush gate caught
+a CMD_FLUSH overtaking an earlier read before that; PASS after). The gate
+costs nothing measurable (second run: 1030 / 6892 / 24714 / 73792 /
+149674 KB/s).
