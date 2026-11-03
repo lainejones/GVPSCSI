@@ -244,7 +244,11 @@ static UBYTE wd_poll(ULONG n)
 {
     while (n--) {
         if (irq_new) { irq_new = 0; return irq_csr; }     /* the server took it */
-        if (SASR & ASR_INT) return wd_r(WD_STATUS);
+        if (SASR & ASR_INT) {
+            UBYTE c = wd_r(WD_STATUS);
+            if (irq_new) { irq_new = 0; c = irq_csr; }   /* ... between the two reads */
+            return c;
+        }
         (void)*(volatile UBYTE *)0xBFE001UL;
     }
     return CSR_NONE;
@@ -265,7 +269,8 @@ static int wd_reset(void)
     wd_w(WD_CONTROL, CTL_EDI);
     wd_w(WD_TIMEOUT, 45);                           /* selection time-out: 45 * 80 / 14.3 MHz = 250 ms */
     wd_w(WD_SYNC, 0);                               /* asynchronous */
-    wd_w(WD_SOURCE_ID, 0);
+    wd_w(WD_SOURCE_ID, 0);                          /* no reselection: the IDENTIFY the chip sends
+                                                     * with each command then denies disconnects */
     return st == CSR_RESET_EAF || st == 0x00;
 }
 
@@ -314,13 +319,16 @@ static int find_board(void)
 static int board_up(void)
 {
     ULONG n;
-    if (!find_board()) return 0;
-    SECRET2 = 1;                    /* as GVP's own driver sets the controller up */
+    if (!find_board()) { noboard = 1; return 0; }
+    /* the DMA controller's wake-up, as Linux's gvp11 driver does it (the
+     * register names are its too). The BANK register is left alone: on an
+     * A530 its low bits hold the MapROM setting (WinUAE's cpuboard_gvpmaprom),
+     * and zeroing it would pull a remapped Kickstart from under the system. */
+    SECRET2 = 1;
     SECRET1 = 0;
     SECRET3 = 15;
     for (n = 0; (CNTR & CNTR_BUSY) && n < 100000; n++) ;
     CNTR = 0;
-    BANK = 0;
     isr.is_Node.ln_Type = NT_INTERRUPT;
     isr.is_Node.ln_Pri = 0;
     isr.is_Node.ln_Name = (char *)gv_devname;
@@ -328,7 +336,12 @@ static int board_up(void)
     AddIntServer(INTB_PORTS, &isr);
     cntr_on = cntr_cur = CNTR_INTEN;
     CNTR = cntr_on;
-    wd_reset();
+    if (!wd_reset()) {              /* the chip did not answer its reset: not usable */
+        CNTR = 0;
+        RemIntServer(INTB_PORTS, &isr);
+        gb = NULL;
+        return 0;
+    }
     board->cd_Driver = gvdev;
     board->cd_Flags &= ~CDF_CONFIGME;
     return 1;
@@ -405,17 +418,23 @@ static void dma_stop(void)
     CNTR = cntr_on;
 }
 
-/* (re)start the select-and-transfer at the chip's phase ph */
-static void sat(UBYTE ph)
+/* (re)start the select-and-transfer at the chip's phase ph; 0 = the chip
+ * stayed busy (about 100 ms) and took no command */
+static int sat(UBYTE ph)
 {
+    ULONG n = 0;
     Disable();
     irq_new = 0;
     SetSignal(0, intmask);
-    while (SASR & (ASR_BSY | ASR_CIP)) stats.bsy_spins++;
+    while (SASR & (ASR_BSY | ASR_CIP)) {
+        stats.bsy_spins++;
+        if (++n > 70000) { Enable(); return 0; }
+    }
     stats.cmds++;
     wd_w(WD_PHASE, ph);
     wd_w(WD_COMMAND, CMD_SEL_ATN_XFER);
     Enable();
+    return 1;
 }
 
 static void set_tc(ULONG n)
@@ -432,7 +451,7 @@ static int run_cmd(int id, int lun, const UBYTE *cdb, int cdblen,
                    UBYTE *data, ULONG len, int out, ULONG *actual)
 {
     UBYTE *dma = data, csr;
-    int st = GV_PHASE, own = 0, i, have = 0;
+    int st = GV_PHASE, own = 0, i, have = 0, dma_on = 0;
     ULONG drained = 0, got = 0, plen;
 
     *actual = 0;
@@ -448,6 +467,7 @@ static int run_cmd(int id, int lun, const UBYTE *cdb, int cdblen,
     if (len) {
         if (copyback) { plen = len; CachePreDMA(dma, &plen, out ? DMA_ReadFromRAM : 0); }
         dma_go(dma, out);
+        dma_on = 1;
     }
     Disable();
     wd_w(WD_OWN_ID, (UBYTE)cdblen);                 /* the CDB size, for groups the chip doesn't know */
@@ -459,13 +479,15 @@ static int run_cmd(int id, int lun, const UBYTE *cdb, int cdblen,
     wd_w(WD_CONTROL, len ? CTL_DMA | CTL_EDI : CTL_EDI);
     set_tc(len);
     Enable();
-    sat(0x00);
+    csr = sat(0x00) ? wait_int(budget(cdb[0])) : CSR_NONE;
     for (;;) {
-        csr = wait_int(budget(cdb[0]));
         if (!have && csr != CSR_NONE) { got = len - wd_tc(); have = 1; }
         if (csr == CSR_DONE) { st = wd_r(WD_TARGET_LUN); break; }
         if (csr == CSR_TIMEOUT) { st = GV_NOTARGET; break; }
-        if (csr == CSR_UNEXP_STAT || csr == CSR_SRV_STAT) { sat(0x46); continue; }
+        if (csr == CSR_UNEXP_STAT || csr == CSR_SRV_STAT) {
+            csr = sat(0x46) ? wait_int(budget(cdb[0])) : CSR_NONE;
+            continue;
+        }
         if ((csr == CSR_UNEXP_DIN || csr == CSR_SRV_DIN) && !out && drained < 65536) {
             /* more than the buffer holds (an allocation length longer than
              * scsi_Length): the rest goes to the bounce buffer and is dropped */
@@ -474,8 +496,9 @@ static int run_cmd(int id, int lun, const UBYTE *cdb, int cdblen,
             wd_w(WD_CONTROL, CTL_DMA | CTL_EDI);
             set_tc(n);
             dma_go(bounce + BOUNCE_SIZE, 0);
+            dma_on = 1;
             drained += n;
-            sat(0x45);
+            csr = sat(0x45) ? wait_int(budget(cdb[0])) : CSR_NONE;
             continue;
         }
         /* a time-out or an answer we can't go on from: the chip lets go */
@@ -484,8 +507,8 @@ static int run_cmd(int id, int lun, const UBYTE *cdb, int cdblen,
         wd_reset();
         break;
     }
+    if (dma_on) dma_stop();
     if (len) {
-        dma_stop();
         /* the caches: a 68040/060's copyback cache needs the full calls; a
          * 68020/030's is write-through, so after a read one CacheClearU()
          * drops the stale lines - exec's CachePostDMA walks the buffer and
@@ -670,7 +693,8 @@ static void scsicmd(struct IOStdReq *io)
 
     UWORD n;
 
-    if (!sc || io->io_Length < sizeof(struct SCSICmd) || !sc->scsi_CmdLength || sc->scsi_CmdLength > 16) {
+    if (!sc || io->io_Length < sizeof(struct SCSICmd) || !sc->scsi_CmdLength || sc->scsi_CmdLength > 16
+        || sc->scsi_Length > 0xffffffUL) {                  /* the chip counts 24 bits */
         io->io_Error = IOERR_BADLENGTH;
         return;
     }
@@ -685,7 +709,7 @@ static void scsicmd(struct IOStdReq *io)
     st = unit_cmd(un, sc->scsi_Command, n, (UBYTE *)sc->scsi_Data,
                   sc->scsi_Length, !(sc->scsi_Flags & SCSIF_READ), &got);
     sc->scsi_Actual = got;
-    sc->scsi_CmdActual = sc->scsi_CmdLength;
+    sc->scsi_CmdActual = st == GV_NOTARGET ? 0 : n;
     sc->scsi_SenseActual = 0;
     io->io_Actual = sizeof(struct SCSICmd);
     if (st < 0) {
@@ -907,7 +931,7 @@ static void probe(struct IOStdReq *io)
     NEWLIST(&un->chgints);
     r = unit_probe(un);
     if (r <= 0) {
-        if (r < 0) absent_at[id] = (UBYTE)(ticks + 1);
+        if (r < 0) absent_at[id] = ticks + 1;
         FreeMem(un, sizeof(*un));
         return;
     }
@@ -966,7 +990,6 @@ static void task_main(void)
     if (!task_ok) {
         /* no board (or no memory): everything goes again and the task ends */
         task = NULL;
-        noboard = 1;
         if (topen == 0) CloseDevice((struct IORequest *)tmo);
         if (bounce) { FreeMem(bounce, BOUNCE_ALLOC); bounce = NULL; }
         if (tmo) DeleteIORequest((struct IORequest *)tmo);
@@ -1016,12 +1039,13 @@ static void task_main(void)
 
 static int start_task(void)
 {
-    struct Task *tc;
+    static struct Task *tc;         /* kept once the task has run: a few KB, no leak per restart */
     UBYTE *stack;
     if (cmdport) return 1;
     if (noboard) return 0;
-    tc = AllocMem(sizeof(*tc) + 4096, MEMF_PUBLIC | MEMF_CLEAR);
+    if (!tc) tc = AllocMem(sizeof(*tc) + 4096, MEMF_PUBLIC);
     if (!tc) return 0;
+    memset(tc, 0, sizeof(*tc));
     stack = (UBYTE *)(tc + 1);
     tc->tc_Node.ln_Type = NT_TASK;
     tc->tc_Node.ln_Name = (char *)gv_devname;
@@ -1032,9 +1056,8 @@ static int start_task(void)
     NEWLIST(&tc->tc_MemEntry);
     opener_task = FindTask(NULL);
     SetSignal(0, SIGF_SINGLE);
-    if (!AddTask(tc, (APTR)task_main, NULL)) { FreeMem(tc, sizeof(*tc) + 4096); return 0; }
+    if (!AddTask(tc, (APTR)task_main, NULL)) return 0;
     Wait(SIGF_SINGLE);
-    /* a task that found no board has ended; its memory stays (a few KB, once) */
     return cmdport != NULL;
 }
 
