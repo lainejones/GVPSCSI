@@ -5,14 +5,16 @@
  * rest of the system still gets while it does.
  *
  *   gvbench [DEVICE=<name>] UNIT=<n> [SECONDS=<n>] [WRITE=<first>,<count>]
- *           [FILES=<dir>] [CHIP] [ODD]
+ *           [FILES=<dir>] [CHIP] [ODD] [SIZE=<bytes>] [LOG=<file>]
  *
  *   Reads (and with WRITE, raw writes inside blocks first..first+count-1 -
  *   their old contents are saved and written back) at several request
  *   sizes, SECONDS each (default 3). FILES=<dir> also times DOS: one 4 MB
  *   file written and read back in 64 KB calls, then 200 files of 4 KB
  *   created, read and deleted. CHIP puts the buffer in chip RAM; ODD puts
- *   it at an odd address (a DMA driver's slow path).
+ *   it at an odd address (a DMA driver's slow path). LOG=<file> appends
+ *   everything printed to that file, under a line with the date and the
+ *   driver's version, so runs under different drivers end up side by side.
  *
  *   "CPU free" is what a task at the lowest priority gets done during the
  *   test, against what it gets with the machine idle: a driver that waits
@@ -25,6 +27,7 @@
 #include <devices/timer.h>
 #include <devices/scsidisk.h>
 #include <dos/dos.h>
+#include <dos/datetime.h>
 #include <proto/exec.h>
 #include <proto/dos.h>
 #include <proto/timer.h>
@@ -32,8 +35,23 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <stdarg.h>
 
-static const char ver[] __attribute__((used)) = "$VER: gvbench 1.0 (3.11.2026) GVPSCSI";
+/* everything printed also goes to the LOG= file */
+static BPTR logfh;
+static void pr(const char *fmt, ...)
+{
+    char line[256];
+    va_list ap;
+    va_start(ap, fmt);
+    vsprintf(line, fmt, ap);
+    va_end(ap);
+    fputs(line, stdout);
+    if (logfh) Write(logfh, line, strlen(line));
+}
+#define printf pr
+
+static const char ver[] __attribute__((used)) = "$VER: gvbench 1.1 (3.11.2026) GVPSCSI";
 
 struct Device *TimerBase;
 static struct timerequest *treq;
@@ -166,8 +184,8 @@ static void files(const char *dir, UBYTE *buf)
 
 int main(void)
 {
-    LONG args[8] = { 0 };
-    struct RDArgs *rda = ReadArgs((STRPTR)"DEVICE/K,UNIT/A/K/N,SECONDS/K/N,WRITE/K,FILES/K,CHIP/S,ODD/S,SIZE/K/N", args, NULL);
+    LONG args[9] = { 0 };
+    struct RDArgs *rda = ReadArgs((STRPTR)"DEVICE/K,UNIT/A/K/N,SECONDS/K/N,WRITE/K,FILES/K,CHIP/S,ODD/S,SIZE/K/N,LOG/K", args, NULL);
     const char *dev = args[0] ? (const char *)args[0] : "gvpscsi.device";
     static const ULONG sizes[] = { 512, 4096, 16384, 65536, 262144, 0 };
     ULONG secs, wfirst = 0, wcount = 0, i, maxlen = 262144, fr;
@@ -200,6 +218,22 @@ int main(void)
     if (OpenDevice((STRPTR)dev, *(LONG *)args[1], (struct IORequest *)io, 0)) {
         printf("gvbench: can't open %s unit %ld\n", dev, (long)*(LONG *)args[1]);
         rc = 20; goto out_t;
+    }
+    if (args[8]) {
+        struct DateTime dt;
+        char day[LEN_DATSTRING], date[LEN_DATSTRING], tm[LEN_DATSTRING], idl[80];
+        const char *id = (const char *)io->io_Device->dd_Library.lib_IdString;
+        ULONG k;
+        if (!(logfh = Open((STRPTR)args[8], MODE_READWRITE))) { printf("gvbench: can't open the log %s\n", (char *)args[8]); rc = 20; goto out_d; }
+        Seek(logfh, 0, OFFSET_END);
+        memset(&dt, 0, sizeof(dt));
+        DateStamp(&dt.dat_Stamp);
+        dt.dat_Format = FORMAT_DOS;
+        dt.dat_StrDay = day; dt.dat_StrDate = date; dt.dat_StrTime = tm;
+        DateToStr(&dt);
+        for (k = 0; id && id[k] && id[k] != 13 && id[k] != 10 && k < sizeof(idl) - 1; k++) idl[k] = id[k];
+        idl[k] = 0;
+        printf("\n==== %s %s %s: %s ====\n", day, date, tm, idl);
     }
     io->io_Command = TD_GETGEOMETRY;
     io->io_Data = &dg;
@@ -274,6 +308,7 @@ out_s:
 out_m:
     FreeMem(mem, maxlen + 4);
 out_d:
+    if (logfh) Close(logfh);
     CloseDevice((struct IORequest *)io);
 out_t:
     CloseDevice((struct IORequest *)treq);
