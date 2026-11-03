@@ -1,0 +1,1174 @@
+/*
+ * gvpscsi.device - a driver for GVP's Series II SCSI (A530, A2000 HC+8 and
+ * the G-Force/Combo boards' SCSI part). Part of GVPSCSI. GPL-3.0-only, see LICENSE.
+ *
+ * The board is a WD33C93(A) with GVP's own DMA controller (docs/hardware.md).
+ * Every command is one "select-and-transfer": the CDB goes into the chip's
+ * registers, the DMA controller is pointed at the buffer, and the chip runs
+ * the whole SCSI conversation by itself and interrupts (INT2) when it is
+ * done or something unexpected happened. One driver task runs the commands
+ * and sleeps while they run.
+ *
+ * The DMA reaches the low 16 MB only, and only from an even address: other
+ * buffers (an odd address, an accelerator's 32-bit RAM) go through a bounce
+ * buffer.
+ *
+ * Unit number = SCSI id (0-6) + 10 * LUN.
+ *
+ * No dos.library, no static data that a ROM copy could not set up: the same
+ * code is meant to go into the board's 16 KB EPROM later.
+ */
+#include <exec/types.h>
+#include <exec/libraries.h>
+#include <exec/devices.h>
+#include <exec/io.h>
+#include <exec/errors.h>
+#include <exec/memory.h>
+#include <exec/execbase.h>
+#include <exec/tasks.h>
+#include <exec/semaphores.h>
+#include <exec/interrupts.h>
+#include <hardware/intbits.h>
+#include <devices/trackdisk.h>
+#include <devices/timer.h>
+#include <devices/scsidisk.h>
+#include <devices/newstyle.h>
+#include <libraries/configvars.h>
+#include <proto/exec.h>
+#include <proto/expansion.h>
+
+#define REG(r, decl) register decl __asm(#r)
+
+struct ExecBase *SysBase;
+extern const char gv_devname[], gv_idstring[];
+
+/* ---- hardware ----------------------------------------------------------- */
+
+#define GVP_MANUF   2017            /* Great Valley Products */
+#define GVP_PROD    11              /* Series II (also the memory-only boards: the chip is probed) */
+
+static volatile UBYTE *gb;          /* the board's base */
+#define CNTR     (*(volatile UWORD *)(gb + 0x40))
+#define SASR     (*(volatile UBYTE *)(gb + 0x61))   /* write: the WD register number; read: aux status */
+#define SCMD     (*(volatile UBYTE *)(gb + 0x63))   /* the WD register itself */
+#define BANK     (*(volatile UWORD *)(gb + 0x68))
+#define ACR      (*(volatile ULONG *)(gb + 0x70))   /* DMA address */
+#define SECRET1  (*(volatile UWORD *)(gb + 0x74))
+#define ST_DMA   (*(volatile UWORD *)(gb + 0x76))
+#define SP_DMA   (*(volatile UWORD *)(gb + 0x78))
+#define SECRET2  (*(volatile UWORD *)(gb + 0x7a))
+#define SECRET3  (*(volatile UWORD *)(gb + 0x7c))
+#define VERSION  (*(volatile UBYTE *)(gb + 0x8001)) /* GVP's board code, odd bytes of the ROM space */
+
+#define CNTR_BUSY      0x01
+#define CNTR_INTPEND   0x02
+#define CNTR_INTEN     0x08
+#define CNTR_DIRWRITE  0x10         /* memory -> SCSI */
+
+#define VER_CLK10      0x08         /* set: the chip runs at 8-10 MHz, else 14 MHz */
+
+/* WD33C93 registers */
+#define WD_OWN_ID       0x00        /* the CDB size after a reset */
+#define WD_CONTROL      0x01
+#define WD_TIMEOUT      0x02
+#define WD_CDB1         0x03
+#define WD_TARGET_LUN   0x0f        /* after the command: the target's status byte */
+#define WD_PHASE        0x10
+#define WD_SYNC         0x11
+#define WD_TC_MSB       0x12
+#define WD_DEST_ID      0x15
+#define WD_SOURCE_ID    0x16
+#define WD_STATUS       0x17
+#define WD_COMMAND      0x18
+
+#define CMD_WD_RESET    0x00
+#define CMD_WD_ABORT    0x01
+#define CMD_SEL_ATN_XFER 0x08
+
+#define ASR_INT         0x80
+#define ASR_LCI         0x40
+#define ASR_BSY         0x20
+#define ASR_CIP         0x10
+
+#define CTL_DMA         0x80        /* single-byte DMA: GVP's controller */
+#define CTL_EDI         0x08        /* one interrupt at the end, not two */
+
+#define OWN_EAF         0x08        /* advanced features: the CDB size register for odd groups */
+#define OWN_FS_12_15    0x40
+
+/* the chip's answers (SCSI status register) */
+#define CSR_RESET_EAF   0x01
+#define CSR_DONE        0x16        /* select-and-transfer completed */
+#define CSR_TIMEOUT     0x42        /* nobody answered the selection */
+#define CSR_UNEXP_DOUT  0x48        /* the target wants data out we don't have */
+#define CSR_UNEXP_DIN   0x49        /* the target has more data in than asked for */
+#define CSR_UNEXP_STAT  0x4b        /* the target went to status early (short transfer) */
+#define CSR_SRV_DIN     0x89
+#define CSR_SRV_STAT    0x8b
+#define CSR_NONE        0xff        /* no interrupt in time */
+
+#define DMA_LIMIT   0x01000000UL    /* the DMA's reach */
+#define BOUNCE_SIZE 32768           /* + 512 behind it: where unwanted data in goes */
+#define BOUNCE_ALLOC (BOUNCE_SIZE + 512)
+#define CHUNK       (8UL << 20)     /* the most in one command (the chip counts 24 bits) */
+
+#define OUR_ID 7
+#define MAX_UNITS 77                /* ids 0-6, LUNs 0-7: unit = id + 10 * lun */
+
+/* results besides a status byte */
+#define GV_NOTARGET (-1)
+#define GV_PHASE    (-2)            /* the conversation went wrong; the chip was reset */
+#define GV_NOMEM    (-3)
+
+struct GVUnit {
+    struct Unit u;
+    UBYTE id, lun, removable, devtype;
+    UBYTE wp;                       /* write protected (TD_PROTSTATUS) */
+    UBYTE medium;                   /* the last poll: 0 unknown, 1 a medium in, 2 none */
+    UBYTE quiet;                    /* polls left in which an attention alone is not a new change */
+    ULONG blocks, bsize;            /* from READ CAPACITY (0 = not read yet, or no medium) */
+    ULONG changes;
+    struct List chgints;            /* pending TD_ADDCHANGEINT requests */
+};
+
+#define NEWLIST(l) do { (l)->lh_Head = (struct Node *)&(l)->lh_Tail; (l)->lh_Tail = NULL; \
+                        (l)->lh_TailPred = (struct Node *)&(l)->lh_Head; } while (0)
+
+/* private commands to the driver task */
+#define GV_PROBE    0x7fe0          /* io_Offset = unit number; io_Data <- the unit or NULL */
+
+/* ---- state -------------------------------------------------------------- */
+
+static struct Device *gvdev;
+static BPTR seglist;
+static struct GVUnit *units[MAX_UNITS];
+static struct Task *task;
+static struct MsgPort *cmdport;     /* the task's; NULL until it runs */
+static struct SignalSemaphore openlock;
+static struct ConfigDev *board;
+static UBYTE *bounce;               /* BOUNCE_SIZE bytes the DMA reaches */
+static UBYTE sense_buf[32];
+static struct Interrupt isr;
+static struct timerequest *tmo;     /* the task's time-out timer */
+static ULONG intmask, tmomask;
+static volatile UBYTE irq_csr, irq_new;
+static UWORD cntr_on;               /* CNTR while idle: interrupts on */
+static volatile UWORD cntr_cur;     /* CNTR as it is now (the direction during a DMA) */
+static ULONG ticks;                 /* POLL_SECS periods since the task started */
+static ULONG absent_at[7];          /* ticks + 1 when an id did not answer; 0 = not marked */
+static UBYTE noboard;               /* the task found no board: don't try again */
+
+extern void gv_isr(void);
+
+void *memcpy(void *d, const void *s, unsigned long n)
+{
+    UBYTE *a = d; const UBYTE *b = s;
+    while (n--) *a++ = *b++;
+    return d;
+}
+
+void *memset(void *d, int c, unsigned long n)
+{
+    UBYTE *a = d;
+    while (n--) *a++ = (UBYTE)c;
+    return d;
+}
+
+/* bounce copies: a 68020 and up reads and writes longs at any address, so
+ * an odd buffer goes by the long too; a 68000 takes exec's CopyMem, which
+ * falls back to bytes there */
+static void bcopy_any(const void *s, void *d, ULONG n)
+{
+    if (SysBase->AttnFlags & AFF_68020) {
+        const ULONG *a = s;
+        ULONG *b = d;
+        const UBYTE *c;
+        UBYTE *e;
+        for (; n >= 16; n -= 16) { *b++ = *a++; *b++ = *a++; *b++ = *a++; *b++ = *a++; }
+        for (c = (const UBYTE *)a, e = (UBYTE *)b; n; n--) *e++ = *c++;
+    } else
+        CopyMem((APTR)s, d, n);
+}
+
+static ULONG be32(const UBYTE *p) { return ((ULONG)p[0] << 24) | ((ULONG)p[1] << 16) | ((ULONG)p[2] << 8) | p[3]; }
+
+#ifdef GVDEBUG
+/* a debug build (make DEBUG=1) logs every SCSI command to the serial port */
+static void dbg_c(char c)
+{
+    register struct ExecBase *a6 __asm("a6") = SysBase;
+    register ULONG d0 __asm("d0") = (UBYTE)c;
+    __asm volatile ("jsr -516(%%a6)" : "+r"(d0) : "r"(a6) : "d1", "a0", "a1", "cc", "memory");
+}
+static void dbg_s(const char *s) { while (*s) dbg_c(*s++); }
+static void dbg_x(ULONG v, int n) { while (n--) dbg_c("0123456789abcdef"[(v >> (4 * n)) & 15]); }
+#define DBG(x) do { x; } while (0)
+#else
+#define DBG(x) do { } while (0)
+#endif
+
+/* ---- the WD33C93 -------------------------------------------------------- */
+
+static void wd_w(UBYTE reg, UBYTE v) { SASR = reg; SCMD = v; }
+static UBYTE wd_r(UBYTE reg) { SASR = reg; return SCMD; }
+
+static ULONG wd_tc(void)
+{
+    ULONG t;
+    SASR = WD_TC_MSB;               /* the register number counts up by itself */
+    t = (ULONG)SCMD << 16;
+    t |= (ULONG)SCMD << 8;
+    return t | SCMD;
+}
+
+/* a short wait that needs no timer: a CIA read takes about 1.4 us */
+static void spin(ULONG n) { while (n--) (void)*(volatile UBYTE *)0xBFE001UL; }
+
+/* the chip's next interrupt, polled (before the server is in, and for a
+ * reset): its SCSI status, or CSR_NONE after about n * 1.4 us */
+static UBYTE wd_poll(ULONG n)
+{
+    while (n--) {
+        if (irq_new) { irq_new = 0; return irq_csr; }     /* the server took it */
+        if (SASR & ASR_INT) return wd_r(WD_STATUS);
+        (void)*(volatile UBYTE *)0xBFE001UL;
+    }
+    return CSR_NONE;
+}
+
+/* reset the chip and set it up: our id, the clock, advanced features */
+static int wd_reset(void)
+{
+    UBYTE fs = (VERSION & VER_CLK10) ? 0 : OWN_FS_12_15;
+    UBYTE st;
+    Disable();
+    irq_new = 0;
+    wd_w(WD_OWN_ID, OUR_ID | fs | OWN_EAF);
+    wd_w(WD_COMMAND, CMD_WD_RESET);
+    Enable();
+    spin(50);
+    st = wd_poll(140000);
+    wd_w(WD_CONTROL, CTL_EDI);
+    wd_w(WD_TIMEOUT, 45);                           /* selection time-out: 45 * 80 / 14.3 MHz = 250 ms */
+    wd_w(WD_SYNC, 0);                               /* asynchronous */
+    wd_w(WD_SOURCE_ID, 0);
+    return st == CSR_RESET_EAF || st == 0x00;
+}
+
+/* is a WD33C93 at this board? Two values through a register that keeps them */
+static int wd_there(void)
+{
+    wd_w(WD_TIMEOUT, 0x5a);
+    if (wd_r(WD_TIMEOUT) != 0x5a) return 0;
+    wd_w(WD_TIMEOUT, 0xa5);
+    return wd_r(WD_TIMEOUT) == 0xa5;
+}
+
+/* the INT2 server: the board's interrupt pending? Then the chip's status
+ * (reading it clears the chip's interrupt) goes to the task. */
+ULONG gv_isr_c(void)
+{
+    if (!(CNTR & CNTR_INTPEND)) return 0;
+    if (SASR & ASR_INT) {
+        irq_csr = wd_r(WD_STATUS);
+        irq_new = 1;
+        if (task) Signal(task, intmask);
+    }
+    CNTR = cntr_cur;                /* and the controller's pending bit */
+    return 1;
+}
+
+/* the board: the first Series II whose chip answers and that no driver has */
+static int find_board(void)
+{
+    struct Library *ExpansionBase = OpenLibrary((STRPTR)"expansion.library", 36);
+    struct ConfigDev *cd = NULL;
+    if (!ExpansionBase) return 0;
+    while ((cd = FindConfigDev(cd, GVP_MANUF, GVP_PROD))) {
+        if (cd->cd_Driver) continue;
+        gb = (volatile UBYTE *)cd->cd_BoardAddr;
+        if (wd_there()) break;
+    }
+    CloseLibrary(ExpansionBase);
+    if (!cd) { gb = NULL; return 0; }
+    board = cd;
+    return 1;
+}
+
+static int board_up(void)
+{
+    ULONG n;
+    if (!find_board()) return 0;
+    SECRET2 = 1;                    /* as GVP's own driver sets the controller up */
+    SECRET1 = 0;
+    SECRET3 = 15;
+    for (n = 0; (CNTR & CNTR_BUSY) && n < 100000; n++) ;
+    CNTR = 0;
+    BANK = 0;
+    isr.is_Node.ln_Type = NT_INTERRUPT;
+    isr.is_Node.ln_Pri = 0;
+    isr.is_Node.ln_Name = (char *)gv_devname;
+    isr.is_Code = (void (*)())gv_isr;
+    AddIntServer(INTB_PORTS, &isr);
+    cntr_on = cntr_cur = CNTR_INTEN;
+    CNTR = cntr_on;
+    wd_reset();
+    board->cd_Driver = gvdev;
+    board->cd_Flags &= ~CDF_CONFIGME;
+    return 1;
+}
+
+static void board_down(void)
+{
+    if (!gb) return;
+    CNTR = 0;
+    RemIntServer(INTB_PORTS, &isr);
+    board->cd_Driver = NULL;
+    gb = NULL;
+}
+
+/* ---- one SCSI command --------------------------------------------------- */
+
+/* How long a command may take: 10 s, except for the ones that do their work
+ * before they answer (FORMAT UNIT, a START on an old drive, VERIFY, ...). */
+static ULONG budget(UBYTE op)
+{
+    switch (op) {
+    case 0x04: case 0x48: case 0x19:                    /* FORMAT UNIT, SANITIZE, ERASE */
+        return 600;
+    case 0x41: case 0x93: case 0x1d: case 0x1b:         /* WRITE SAME, SEND DIAGNOSTIC, START STOP */
+    case 0x2f: case 0x8f: case 0x35: case 0x91:         /* VERIFY, SYNCHRONIZE CACHE */
+    case 0x01: case 0x11:                               /* REWIND, SPACE */
+        return 120;
+    }
+    return 10;
+}
+
+/* The watchdog: a one-second timer that always runs, so a command needs no
+ * timer request of its own (starting and aborting one per command cost a
+ * small read about a third of its time). */
+static volatile ULONG wd_secs;
+
+static void watchdog(void)
+{
+    if (!GetMsg(tmo->tr_node.io_Message.mn_ReplyPort)) return;
+    wd_secs++;
+    tmo->tr_node.io_Command = TR_ADDREQUEST;
+    tmo->tr_time.tv_secs = 1;
+    tmo->tr_time.tv_micro = 0;
+    SendIO((struct IORequest *)tmo);
+}
+
+/* the next interrupt from the chip, or CSR_NONE after secs (to secs + 1) */
+static UBYTE wait_int(ULONG secs)
+{
+    ULONG t0 = wd_secs;
+    UBYTE c;
+    for (;;) {
+        Disable();
+        if (irq_new) { irq_new = 0; c = irq_csr; Enable(); return c; }
+        Enable();
+        if (wd_secs - t0 > secs) return CSR_NONE;
+        if (Wait(intmask | tmomask) & tmomask) watchdog();
+    }
+}
+
+static void dma_go(UBYTE *p, int out)
+{
+    cntr_cur = cntr_on | (out ? CNTR_DIRWRITE : 0);
+    CNTR = cntr_cur;
+    ACR = (ULONG)p;
+    ST_DMA = 1;
+}
+
+static void dma_stop(void)
+{
+    SP_DMA = 1;
+    cntr_cur = cntr_on;
+    CNTR = cntr_on;
+}
+
+/* (re)start the select-and-transfer at the chip's phase ph */
+static void sat(UBYTE ph)
+{
+    Disable();
+    irq_new = 0;
+    SetSignal(0, intmask);
+    while (SASR & (ASR_BSY | ASR_CIP)) ;
+    wd_w(WD_PHASE, ph);
+    wd_w(WD_COMMAND, CMD_SEL_ATN_XFER);
+    Enable();
+}
+
+static void set_tc(ULONG n)
+{
+    SASR = WD_TC_MSB;
+    SCMD = (UBYTE)(n >> 16);
+    SCMD = (UBYTE)(n >> 8);
+    SCMD = (UBYTE)n;
+}
+
+/* Returns the status byte, GV_NOTARGET, GV_PHASE or GV_NOMEM. *actual = the
+ * bytes that really moved to or from the caller's buffer. */
+static int run_cmd(int id, int lun, const UBYTE *cdb, int cdblen,
+                   UBYTE *data, ULONG len, int out, ULONG *actual)
+{
+    UBYTE *dma = data, csr;
+    int st = GV_PHASE, own = 0, i, have = 0;
+    ULONG drained = 0, got = 0, plen;
+
+    *actual = 0;
+    if (len && (((ULONG)data & 1) || (ULONG)data + len > DMA_LIMIT)) {
+        if (len <= BOUNCE_SIZE) dma = bounce;
+        else if ((dma = AllocMem(len, MEMF_24BITDMA | MEMF_PUBLIC))) own = 1;
+        else return GV_NOMEM;
+        if (out) bcopy_any(data, dma, len);
+    }
+    DBG({ dbg_s("scsi "); dbg_x(id, 1); dbg_c(' '); for (i = 0; i < cdblen; i++) dbg_x(cdb[i], 2);
+          dbg_s(" len "); dbg_x(len, 8); dbg_s(out ? " out\r\n" : " in\r\n"); });
+    if (len) { plen = len; (void)plen; dma_go(dma, out); }
+    Disable();
+    wd_w(WD_OWN_ID, (UBYTE)cdblen);                 /* the CDB size, for groups the chip doesn't know */
+    /* all 12 CDB registers: the chip sends as many as the group says, and a
+     * short CDB from a program is padded with zeros, not the last command's bytes */
+    for (i = 0; i < 12; i++) wd_w(WD_CDB1 + i, i < cdblen ? cdb[i] : 0);
+    wd_w(WD_TARGET_LUN, (UBYTE)lun);
+    wd_w(WD_DEST_ID, (UBYTE)id);
+    wd_w(WD_CONTROL, len ? CTL_DMA | CTL_EDI : CTL_EDI);
+    set_tc(len);
+    Enable();
+    sat(0x00);
+    for (;;) {
+        csr = wait_int(budget(cdb[0]));
+        if (!have && csr != CSR_NONE) { got = len - wd_tc(); have = 1; }
+        if (csr == CSR_DONE) { st = wd_r(WD_TARGET_LUN); break; }
+        if (csr == CSR_TIMEOUT) { st = GV_NOTARGET; break; }
+        if (csr == CSR_UNEXP_STAT || csr == CSR_SRV_STAT) { sat(0x46); continue; }
+        if ((csr == CSR_UNEXP_DIN || csr == CSR_SRV_DIN) && !out && drained < 65536) {
+            /* more than the buffer holds (an allocation length longer than
+             * scsi_Length): the rest goes to the bounce buffer and is dropped */
+            ULONG n = 512;
+            dma_stop();
+            wd_w(WD_CONTROL, CTL_DMA | CTL_EDI);
+            set_tc(n);
+            dma_go(bounce + BOUNCE_SIZE, 0);
+            drained += n;
+            sat(0x45);
+            continue;
+        }
+        /* a time-out or an answer we can't go on from: the chip lets go */
+        DBG({ dbg_s("  csr "); dbg_x(csr, 2); dbg_s("\r\n"); });
+        if (csr == CSR_NONE) { Disable(); wd_w(WD_COMMAND, CMD_WD_ABORT); Enable(); wait_int(1); }
+        wd_reset();
+        break;
+    }
+    if (len) {
+        dma_stop();
+        plen = len;
+        (void)plen;
+        if (dma != data && !out) bcopy_any(dma, data, got);
+        if (own) FreeMem(dma, len);
+    }
+    *actual = got;
+    DBG({ dbg_s("  -> "); dbg_x((ULONG)st, 8); dbg_s(" got "); dbg_x(got, 8); dbg_s("\r\n"); });
+    return st;
+}
+
+/* ---- units -------------------------------------------------------------- */
+
+static int unit_cmd(struct GVUnit *un, const UBYTE *cdb, int cdblen, UBYTE *data, ULONG len, int out,
+                    ULONG *actual)
+{
+    return run_cmd(un->id, un->lun, cdb, cdblen, data, len, out, actual);
+}
+
+static int request_sense(struct GVUnit *un, UBYTE *buf, int len, ULONG *got)
+{
+    UBYTE cdb[6] = { 0x03, 0, 0, 0, (UBYTE)len, 0 };
+    return unit_cmd(un, cdb, 6, buf, len, 0, got);
+}
+
+/* INQUIRY + READ CAPACITY (a drive still spinning up gets a few tries).
+ * 1 = there, 0 = no such LUN, -1 = no target answers at that id */
+static int unit_probe(struct GVUnit *un)
+{
+    UBYTE cdb[10], cap[8], *inq = sense_buf;
+    ULONG got;
+    int i, st;
+
+    memset(cdb, 0, sizeof(cdb));
+    cdb[0] = 0x12; cdb[4] = 32;
+    st = unit_cmd(un, cdb, 6, inq, 32, 0, &got);
+    if (st == GV_NOTARGET) return -1;
+    if (st < 0 || got < 5 || (inq[0] & 0xe0)) return 0;
+    un->devtype = inq[0] & 0x1f;
+    un->removable = (inq[1] & 0x80) != 0;
+    /* write protection: bit 7 of byte 2 of the MODE SENSE(6) header (page
+     * $3F, or page 0 for a drive that refuses "all pages"); a CD-ROM always */
+    un->wp = un->devtype == 5;
+    for (i = 0; i < 2; i++) {
+        UBYTE hdr[4];
+        memset(cdb, 0, sizeof(cdb));
+        cdb[0] = 0x1a; cdb[2] = i ? 0x00 : 0x3f; cdb[4] = 4;
+        st = unit_cmd(un, cdb, 6, hdr, 4, 0, &got);
+        if (st == 0 && got >= 3) { if (hdr[2] & 0x80) un->wp = 1; break; }
+        if (st == 2) request_sense(un, sense_buf, 18, &got);
+    }
+    for (i = 0; i < 3; i++) {
+        memset(cdb, 0, sizeof(cdb));
+        cdb[0] = 0x25;
+        st = unit_cmd(un, cdb, 10, cap, 8, 0, &got);
+        if (st == 0 && got == 8) {
+            un->blocks = be32(cap) + 1;
+            un->bsize = be32(cap + 4);
+            if (!un->bsize) un->bsize = 512;
+            return 1;
+        }
+        if (st == 2) request_sense(un, sense_buf, 18, &got);     /* clears a unit attention */
+    }
+    /* there, but no medium / not ready: the size stays unknown until a READ
+     * CAPACITY works (rw asks again on every request) */
+    un->blocks = 0;
+    un->bsize = 0;
+    return 1;
+}
+
+/* ---- requests ----------------------------------------------------------- */
+
+static void reply(struct IOStdReq *io)
+{
+    if (!(io->io_Flags & IOF_QUICK))
+        ReplyMsg(&io->io_Message);
+}
+
+static void fire_change(struct GVUnit *un);
+
+/* the io_Error for a READ/WRITE that ended with CHECK CONDITION */
+static BYTE sense_error(struct GVUnit *un)
+{
+    switch (sense_buf[2] & 0x0f) {
+    case 0x02: return un->removable || sense_buf[12] == 0x3a ? TDERR_DiskChanged : TDERR_NotSpecified;
+    case 0x03: return TDERR_BadSecSum;            /* MEDIUM ERROR */
+    case 0x05: return sense_buf[12] == 0x21 ? TDERR_SeekError : TDERR_NotSpecified;
+    case 0x06: return TDERR_DiskChanged;          /* UNIT ATTENTION */
+    case 0x07: return TDERR_WriteProt;            /* DATA PROTECT */
+    }
+    return TDERR_NotSpecified;
+}
+
+static void rw(struct IOStdReq *io, int out, int is64)
+{
+    struct GVUnit *un = (struct GVUnit *)io->io_Unit;
+    ULONG hi = is64 ? io->io_Actual : 0, lo = io->io_Offset, len = io->io_Length, done = 0;
+    ULONG bs, lba, nblk, lim;
+    UBYTE *data = io->io_Data;
+    int retried = 0;
+
+    io->io_Actual = 0;
+    if (!un->bsize && unit_probe(un) <= 0) { io->io_Error = TDERR_DiskChanged; return; }
+    if (!un->bsize) { io->io_Error = un->removable ? TDERR_DiskChanged : TDERR_NotSpecified; return; }
+    bs = un->bsize;
+    if (len % bs) { io->io_Error = IOERR_BADLENGTH; return; }
+    /* byte offset -> block, 64-bit: a shift for powers of two, else a division */
+    if (bs & (bs - 1)) {
+        /* 64 / 32 bits by hand: libgcc's division is a kilobyte of ROM */
+        ULONG r = 0;
+        int k;
+        if (hi >= bs) { io->io_Error = IOERR_BADADDRESS; return; }   /* the block would not fit 32 bits */
+        r = hi;
+        lba = 0;
+        for (k = 31; k >= 0; k--) {
+            int top = (r & 0x80000000UL) != 0;
+            r = (r << 1) | ((lo >> k) & 1);
+            lba <<= 1;
+            if (top || r >= bs) { r -= bs; lba |= 1; }
+        }
+        if (r) { io->io_Error = IOERR_BADLENGTH; return; }
+    } else {
+        int sh = 0;
+        ULONG b = bs;
+        while (b > 1) { b >>= 1; sh++; }
+        if (lo % bs) { io->io_Error = IOERR_BADLENGTH; return; }
+        lba = (lo >> sh) | (sh ? hi << (32 - sh) : 0);
+        if (sh < 32 && (hi >> sh)) { io->io_Error = IOERR_BADADDRESS; return; }
+    }
+    if (un->blocks && len && (lba >= un->blocks || len / bs > un->blocks - lba)) {
+        io->io_Error = TDERR_SeekError;           /* past the end: refused before anything is sent */
+        return;
+    }
+    /* a buffer the DMA can't reach goes through the bounce buffer, a piece at a time */
+    lim = (((ULONG)data & 1) || (ULONG)data + len > DMA_LIMIT) ? BOUNCE_SIZE : CHUNK;
+    while (done < len) {
+        UBYTE cdb[10];
+        ULONG want = len - done, got;
+        int st;
+        if (want > lim) want = lim;
+        nblk = want / bs;
+        if (nblk > 0xffff) nblk = 0xffff;
+        if (!nblk) { io->io_Error = IOERR_BADLENGTH; break; }    /* a block bigger than the bounce buffer */
+        want = nblk * bs;
+        cdb[0] = out ? 0x2a : 0x28; cdb[1] = 0;
+        cdb[2] = (UBYTE)(lba >> 24); cdb[3] = (UBYTE)(lba >> 16); cdb[4] = (UBYTE)(lba >> 8); cdb[5] = (UBYTE)lba;
+        cdb[6] = 0; cdb[7] = (UBYTE)(nblk >> 8); cdb[8] = (UBYTE)nblk; cdb[9] = 0;
+        st = unit_cmd(un, cdb, 10, data + done, want, out, &got);
+        if (st != 0) {
+            io->io_Error = TDERR_NotSpecified;
+            if (st == 2) {
+                memset(sense_buf, 0, sizeof(sense_buf));
+                if (request_sense(un, sense_buf, 18, &got) == 0)
+                    io->io_Error = sense_error(un);
+                if ((sense_buf[2] & 0x0f) == 0x06) {
+                    /* UNIT ATTENTION: a fixed disk gets the chunk once more; a
+                     * removable medium may have been swapped */
+                    if (un->removable) { fire_change(un); un->medium = 1; }
+                    else if (!retried) { retried = 1; io->io_Error = 0; continue; }
+                }
+            }
+            io->io_Actual = done;
+            return;
+        }
+        done += got;
+        lba += nblk;
+        if (got < want) { io->io_Error = TDERR_NotSpecified; break; }
+    }
+    io->io_Actual = done;
+}
+
+/* HD_SCSICMD: a SCSICmd from a program (HDToolBox, CD-ROM file systems) */
+static void scsicmd(struct IOStdReq *io)
+{
+    struct GVUnit *un = (struct GVUnit *)io->io_Unit;
+    struct SCSICmd *sc = (struct SCSICmd *)io->io_Data;
+    ULONG got = 0;
+    int st;
+
+    UWORD n;
+
+    if (!sc || io->io_Length < sizeof(struct SCSICmd) || !sc->scsi_CmdLength || sc->scsi_CmdLength > 16) {
+        io->io_Error = IOERR_BADLENGTH;
+        return;
+    }
+    /* the chip holds a CDB of 12 bytes at most: a longer one is cut to what
+     * its group needs (6, 10, 12); a real 16-byte command can't be sent */
+    n = sc->scsi_CmdLength;
+    if (n > 12) {
+        static const UBYTE grp[8] = { 6, 10, 10, 0, 16, 12, 0, 0 };
+        n = grp[sc->scsi_Command[0] >> 5];
+        if (!n || n > 12) { io->io_Error = IOERR_BADLENGTH; return; }
+    }
+    st = unit_cmd(un, sc->scsi_Command, n, (UBYTE *)sc->scsi_Data,
+                  sc->scsi_Length, !(sc->scsi_Flags & SCSIF_READ), &got);
+    sc->scsi_Actual = got;
+    sc->scsi_CmdActual = sc->scsi_CmdLength;
+    sc->scsi_SenseActual = 0;
+    io->io_Actual = sizeof(struct SCSICmd);
+    if (st < 0) {
+        sc->scsi_Status = 0;
+        io->io_Error = st == GV_NOTARGET ? HFERR_SelTimeout : st == GV_NOMEM ? HFERR_DMA : HFERR_Phase;
+        return;
+    }
+    sc->scsi_Status = (UBYTE)st;
+    if (st != 0) {
+        io->io_Error = HFERR_BadStatus;
+        if (st == 2 && (sc->scsi_Flags & SCSIF_AUTOSENSE) && sc->scsi_SenseData && sc->scsi_SenseLength) {
+            ULONG sg = 0;
+            int n = sc->scsi_SenseLength > 255 ? 255 : sc->scsi_SenseLength;
+            if (request_sense(un, sc->scsi_SenseData, n, &sg) == 0)
+                sc->scsi_SenseActual = (UWORD)sg;
+        }
+    }
+}
+
+static void geometry(struct IOStdReq *io)
+{
+    struct GVUnit *un = (struct GVUnit *)io->io_Unit;
+    struct DriveGeometry *dg = (struct DriveGeometry *)io->io_Data;
+    if (io->io_Length < sizeof(struct DriveGeometry)) { io->io_Error = IOERR_BADLENGTH; return; }
+    if (!un->bsize || !un->blocks) unit_probe(un);
+    memset(dg, 0, sizeof(*dg));
+    dg->dg_SectorSize = un->bsize ? un->bsize : 512;
+    dg->dg_TotalSectors = un->blocks;
+    dg->dg_Heads = 1;
+    dg->dg_TrackSectors = 32;
+    dg->dg_CylSectors = 32;
+    dg->dg_Cylinders = un->blocks / 32;
+    dg->dg_BufMemType = MEMF_PUBLIC;
+    dg->dg_DeviceType = un->devtype;
+    dg->dg_Flags = un->removable ? DGF_REMOVABLE : 0;
+    io->io_Actual = sizeof(struct DriveGeometry);
+}
+
+static const UWORD supported[] = {
+    CMD_RESET, CMD_READ, CMD_WRITE, CMD_UPDATE, CMD_CLEAR, CMD_STOP, CMD_START, CMD_FLUSH,
+    TD_MOTOR, TD_SEEK, TD_FORMAT, TD_REMOVE, TD_CHANGENUM, TD_CHANGESTATE, TD_PROTSTATUS,
+    TD_GETDRIVETYPE, TD_GETNUMTRACKS, TD_ADDCHANGEINT, TD_REMCHANGEINT, TD_GETGEOMETRY,
+    TD_EJECT, TD_READ64, TD_WRITE64, TD_SEEK64, TD_FORMAT64, HD_SCSICMD,
+    NSCMD_DEVICEQUERY, NSCMD_TD_READ64, NSCMD_TD_WRITE64, NSCMD_TD_SEEK64, NSCMD_TD_FORMAT64, 0
+};
+
+/* commands that need the bus (or must keep their place in the queue): the task's */
+static int needs_task(UWORD cmd)
+{
+    switch (cmd) {
+    case CMD_READ: case CMD_WRITE: case TD_FORMAT: case TD_READ64: case TD_WRITE64: case TD_FORMAT64:
+    case NSCMD_TD_READ64: case NSCMD_TD_WRITE64: case NSCMD_TD_FORMAT64: case HD_SCSICMD:
+    case TD_GETGEOMETRY: case TD_CHANGESTATE: case TD_EJECT: case TD_MOTOR: case CMD_UPDATE:
+    case CMD_RESET: case CMD_FLUSH: case GV_PROBE:
+        return 1;
+    }
+    return 0;
+}
+
+static int medium_in(struct GVUnit *un);
+static void probe(struct IOStdReq *io);
+
+static void perform(struct IOStdReq *io)
+{
+    struct GVUnit *un = (struct GVUnit *)io->io_Unit;
+    io->io_Error = 0;
+    switch (io->io_Command) {
+    case CMD_READ:          rw(io, 0, 0); break;
+    case CMD_WRITE:
+    case TD_FORMAT:         rw(io, 1, 0); break;
+    case TD_READ64:
+    case NSCMD_TD_READ64:   rw(io, 0, 1); break;
+    case TD_WRITE64:
+    case TD_FORMAT64:
+    case NSCMD_TD_WRITE64:
+    case NSCMD_TD_FORMAT64: rw(io, 1, 1); break;
+    case HD_SCSICMD:        scsicmd(io); break;
+    case TD_GETGEOMETRY:    geometry(io); break;
+    case GV_PROBE:          probe(io); break;
+    case TD_CHANGESTATE:
+        io->io_Actual = medium_in(un) ? 0 : 1;  /* 0 = a disk is in */
+        break;
+    case TD_EJECT: {
+        UBYTE cdb[6] = { 0x1b, 0, 0, 0, (UBYTE)(io->io_Length ? 2 : 3), 0 };   /* START STOP UNIT */
+        ULONG got;
+        if (unit_cmd(un, cdb, 6, NULL, 0, 0, &got) != 0) io->io_Error = TDERR_NotSpecified;
+        break;
+    }
+    case TD_MOTOR:
+        io->io_Actual = 1;
+        break;
+    case CMD_UPDATE: {
+        /* the drive's write cache: SYNCHRONIZE CACHE; a drive without it
+         * answers ILLEGAL REQUEST (nothing to flush), the sense is cleared */
+        UBYTE cdb[10] = { 0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+        ULONG got;
+        if (!(un->removable && un->medium == 2) && unit_cmd(un, cdb, 10, NULL, 0, 0, &got) == 2)
+            request_sense(un, sense_buf, 18, &got);
+        io->io_Actual = 0;
+        break;
+    }
+    case NSCMD_DEVICEQUERY: {
+        struct NSDeviceQueryResult *q = (struct NSDeviceQueryResult *)io->io_Data;
+        if (!q || io->io_Length < 16) { io->io_Error = IOERR_BADLENGTH; break; }
+        q->nsdqr_DevQueryFormat = 0;
+        q->nsdqr_SizeAvailable = 16;
+        q->nsdqr_DeviceType = NSDEVTYPE_TRACKDISK;
+        q->nsdqr_DeviceSubType = 0;
+        q->nsdqr_SupportedCommands = (UWORD *)supported;
+        io->io_Actual = 16;
+        break;
+    }
+    case CMD_RESET:
+        /* the chip starts over, and the unit reads its capacity again (the
+         * WD33C93 has no SCSI bus reset of its own) */
+        wd_reset();
+        un->bsize = 0;
+        io->io_Actual = 0;
+        break;
+    case CMD_CLEAR: case CMD_STOP: case CMD_START: case CMD_FLUSH:
+    case TD_SEEK: case TD_SEEK64: case NSCMD_TD_SEEK64: case TD_REMOVE:
+        io->io_Actual = 0;
+        break;
+    case TD_ADDCHANGEINT:
+        /* the request stays with us until TD_REMCHANGEINT or AbortIO */
+        Forbid();
+        AddTail(&un->chgints, &io->io_Message.mn_Node);
+        Permit();
+        return;
+    case TD_REMCHANGEINT: {
+        struct Node *n, *next;
+        Forbid();
+        for (n = un->chgints.lh_Head; (next = n->ln_Succ); n = next) {
+            struct IOStdReq *add = (struct IOStdReq *)n;
+            if (add->io_Data == io->io_Data) {
+                Remove(n);
+                if (add != io) { add->io_Error = 0; ReplyMsg(&add->io_Message); }
+                break;
+            }
+        }
+        Permit();
+        io->io_Actual = 0;
+        break;
+    }
+    case TD_CHANGENUM:      io->io_Actual = un->changes; break;
+    case TD_PROTSTATUS:     io->io_Actual = un->wp; break;
+    case TD_GETDRIVETYPE:   io->io_Actual = DRIVE3_5; break;
+    case TD_GETNUMTRACKS:   io->io_Actual = un->blocks / 32; break;
+    default:                io->io_Error = IOERR_NOCMD; break;
+    }
+    reply(io);
+}
+
+/* ---- removable media ---------------------------------------------------- */
+
+/* TEST UNIT READY: 1 = a medium is in. A UNIT ATTENTION counts as a change too. */
+static int medium_in(struct GVUnit *un)
+{
+    UBYTE cdb[6] = { 0, 0, 0, 0, 0, 0 };
+    ULONG got;
+    int st = unit_cmd(un, cdb, 6, NULL, 0, 0, &got), in, ua = 0, k;
+    /* a drive may queue several UNIT ATTENTIONs for one event; each REQUEST
+     * SENSE clears one */
+    for (k = 0; st == 2 && k < 4; k++) {
+        request_sense(un, sense_buf, 18, &got);
+        if ((sense_buf[2] & 0x0f) != 0x06) break;
+        ua = 1;
+        st = unit_cmd(un, cdb, 6, NULL, 0, 0, &got);
+    }
+    in = st == 0;
+    if ((UBYTE)(in ? 1 : 2) != un->medium || (ua && !un->quiet)) {
+        if (un->medium || ua) fire_change(un);
+        un->medium = in ? 1 : 2;
+    }
+    return in;
+}
+
+static void fire_change(struct GVUnit *un)
+{
+    struct Node *n;
+    un->changes++;
+    un->bsize = 0;                              /* READ CAPACITY again: a new disc */
+    un->quiet = 2;
+    Forbid();
+    for (n = un->chgints.lh_Head; n->ln_Succ; n = n->ln_Succ)
+        Cause((struct Interrupt *)((struct IOStdReq *)n)->io_Data);
+    Permit();
+}
+
+#define POLL_SECS 2
+static void poll_units(void)
+{
+    int i;
+    ticks++;
+    for (i = 0; i < MAX_UNITS; i++) {
+        struct GVUnit *un = units[i];
+        if (un && un->quiet) un->quiet--;
+        if (un && un->removable && un->chgints.lh_Head->ln_Succ)
+            medium_in(un);
+    }
+}
+
+/* GV_PROBE: a unit's first open. An id that did not answer is not selected
+ * again for a few seconds: HDToolBox opens every id with every LUN, twice. */
+static void probe(struct IOStdReq *io)
+{
+    ULONG unitnum = io->io_Offset;
+    int id = unitnum % 10, r;
+    struct GVUnit *un;
+
+    io->io_Data = NULL;
+    if (absent_at[id] && ticks + 1 - absent_at[id] < 2) return;
+    absent_at[id] = 0;
+    if (!(un = AllocMem(sizeof(*un), MEMF_PUBLIC | MEMF_CLEAR))) return;
+    un->id = (UBYTE)id;
+    un->lun = (UBYTE)(unitnum / 10);
+    un->u.unit_MsgPort.mp_Node.ln_Type = NT_MSGPORT;
+    un->u.unit_MsgPort.mp_Flags = PA_IGNORE;
+    NEWLIST(&un->chgints);
+    r = unit_probe(un);
+    if (r <= 0) {
+        if (r < 0) absent_at[id] = (UBYTE)(ticks + 1);
+        FreeMem(un, sizeof(*un));
+        return;
+    }
+    units[unitnum] = un;
+    io->io_Data = un;
+}
+
+/* ---- the driver task ---------------------------------------------------- */
+
+static struct Task *opener_task;
+static UBYTE task_ok;
+
+static void task_main(void)
+{
+    struct MsgPort *port, *tport = NULL, *mport;
+    struct timerequest *tr = NULL;
+    struct IOStdReq *io;
+    ULONG tmask = 0;
+    BYTE sig = AllocSignal(-1), isig = AllocSignal(-1), topen = -1;
+
+    port = sig >= 0 && isig >= 0 ? (struct MsgPort *)AllocMem(sizeof(struct MsgPort), MEMF_PUBLIC | MEMF_CLEAR) : NULL;
+    mport = port ? CreateMsgPort() : NULL;
+    tmo = mport ? (struct timerequest *)CreateIORequest(mport, sizeof(*tmo)) : NULL;
+    bounce = tmo ? AllocMem(BOUNCE_ALLOC, MEMF_24BITDMA | MEMF_PUBLIC) : NULL;
+    if (bounce) topen = OpenDevice((STRPTR)"timer.device", UNIT_VBLANK, (struct IORequest *)tmo, 0);
+    if (topen == 0) {
+        port->mp_Node.ln_Type = NT_MSGPORT;
+        port->mp_Flags = PA_SIGNAL;
+        port->mp_SigBit = sig;
+        port->mp_SigTask = FindTask(NULL);
+        NEWLIST(&port->mp_MsgList);
+        intmask = 1UL << isig;
+        tmomask = 1UL << mport->mp_SigBit;
+        task = FindTask(NULL);
+        if (board_up()) {
+            tmo->tr_node.io_Command = TR_ADDREQUEST;    /* the watchdog */
+            tmo->tr_time.tv_secs = 1;
+            tmo->tr_time.tv_micro = 0;
+            SendIO((struct IORequest *)tmo);
+            /* the poll timer (no timer: no change notification, the rest works) */
+            tport = CreateMsgPort();
+            tr = tport ? (struct timerequest *)CreateIORequest(tport, sizeof(*tr)) : NULL;
+            if (tr && OpenDevice((STRPTR)"timer.device", UNIT_VBLANK, (struct IORequest *)tr, 0) == 0) {
+                tmask = 1UL << tport->mp_SigBit;
+                tr->tr_node.io_Command = TR_ADDREQUEST;
+                tr->tr_time.tv_secs = POLL_SECS;
+                tr->tr_time.tv_micro = 0;
+                SendIO((struct IORequest *)tr);
+            } else
+                tr = NULL;
+            cmdport = port;
+            task_ok = 1;
+        }
+    }
+    Signal(opener_task, SIGF_SINGLE);
+    if (!task_ok) {
+        /* no board (or no memory): everything goes again and the task ends */
+        task = NULL;
+        noboard = 1;
+        if (topen == 0) CloseDevice((struct IORequest *)tmo);
+        if (bounce) { FreeMem(bounce, BOUNCE_ALLOC); bounce = NULL; }
+        if (tmo) DeleteIORequest((struct IORequest *)tmo);
+        if (mport) DeleteMsgPort(mport);
+        if (port) FreeMem(port, sizeof(struct MsgPort));
+        tmo = NULL;
+        return;
+    }
+    for (;;) {
+        ULONG got = Wait((1UL << sig) | tmask | tmomask);
+        if (got & tmomask) watchdog();
+        if (tr && (got & tmask) && GetMsg(tport)) {
+            poll_units();
+            tr->tr_node.io_Command = TR_ADDREQUEST;
+            tr->tr_time.tv_secs = POLL_SECS;
+            tr->tr_time.tv_micro = 0;
+            SendIO((struct IORequest *)tr);
+        }
+        while ((io = (struct IOStdReq *)GetMsg(port))) {
+            if (io->io_Command == 0xffff) {     /* our own "stop" */
+                if (tr) {
+                    AbortIO((struct IORequest *)tr);
+                    WaitIO((struct IORequest *)tr);
+                    CloseDevice((struct IORequest *)tr);
+                    DeleteIORequest((struct IORequest *)tr);
+                }
+                if (tport) DeleteMsgPort(tport);
+                board_down();
+                AbortIO((struct IORequest *)tmo);
+                WaitIO((struct IORequest *)tmo);
+                CloseDevice((struct IORequest *)tmo);
+                DeleteIORequest((struct IORequest *)tmo);
+                DeleteMsgPort(mport);
+                FreeMem(bounce, BOUNCE_ALLOC);
+                Forbid();
+                cmdport = NULL;
+                task = NULL;
+                task_ok = 0;
+                FreeMem(port, sizeof(struct MsgPort));
+                ReplyMsg(&io->io_Message);
+                RemTask(NULL);
+            }
+            perform(io);
+        }
+    }
+}
+
+static int start_task(void)
+{
+    struct Task *tc;
+    UBYTE *stack;
+    if (cmdport) return 1;
+    if (noboard) return 0;
+    tc = AllocMem(sizeof(*tc) + 4096, MEMF_PUBLIC | MEMF_CLEAR);
+    if (!tc) return 0;
+    stack = (UBYTE *)(tc + 1);
+    tc->tc_Node.ln_Type = NT_TASK;
+    tc->tc_Node.ln_Name = (char *)gv_devname;
+    tc->tc_Node.ln_Pri = 2;
+    tc->tc_SPLower = stack;
+    tc->tc_SPUpper = stack + 4096;
+    tc->tc_SPReg = tc->tc_SPUpper;
+    NEWLIST(&tc->tc_MemEntry);
+    opener_task = FindTask(NULL);
+    SetSignal(0, SIGF_SINGLE);
+    if (!AddTask(tc, (APTR)task_main, NULL)) { FreeMem(tc, sizeof(*tc) + 4096); return 0; }
+    Wait(SIGF_SINGLE);
+    /* a task that found no board has ended; its memory stays (a few KB, once) */
+    return cmdport != NULL;
+}
+
+/* send a request to the task and wait for it (from an opener's context) */
+static void to_task(struct IOStdReq *io)
+{
+    struct MsgPort *rp = CreateMsgPort();
+    if (!rp) { io->io_Error = IOERR_OPENFAIL; return; }
+    io->io_Message.mn_ReplyPort = rp;
+    io->io_Message.mn_Length = sizeof(*io);
+    io->io_Flags = 0;
+    PutMsg(cmdport, &io->io_Message);
+    WaitPort(rp);
+    GetMsg(rp);
+    DeleteMsgPort(rp);
+}
+
+static void stop_task(void)
+{
+    struct IOStdReq quit;
+    if (!cmdport) return;
+    memset(&quit, 0, sizeof(quit));
+    quit.io_Command = 0xffff;
+    to_task(&quit);
+}
+
+static int gv_ours(struct Unit *u)
+{
+    int i;
+    if (!u) return 0;
+    for (i = 0; i < MAX_UNITS; i++)
+        if (units[i] && u == &units[i]->u) return 1;
+    return 0;
+}
+
+/* ---- device vectors ----------------------------------------------------- */
+
+void gv_open(REG(a1, struct IOStdReq *io), REG(d0, ULONG unitnum), REG(d1, ULONG flags),
+             REG(a6, struct Device *dev))
+{
+    struct GVUnit *un;
+    int id = unitnum % 10, lun = unitnum / 10;
+
+    dev->dd_Library.lib_OpenCnt++;          /* no expunge while we may Wait() */
+    ObtainSemaphore(&openlock);
+    io->io_Error = IOERR_OPENFAIL;
+    if (!start_task()) goto out;
+    io->io_Error = TDERR_BadUnitNum;
+    if (id > 6 || lun > 7) goto out;
+    if (!(un = units[unitnum])) {
+        struct IOStdReq p;
+        memset(&p, 0, sizeof(p));
+        p.io_Command = GV_PROBE;
+        p.io_Offset = unitnum;
+        to_task(&p);
+        if (!(un = p.io_Data)) goto out;
+    }
+    un->u.unit_OpenCnt++;
+    io->io_Unit = &un->u;
+    io->io_Error = 0;
+    dev->dd_Library.lib_OpenCnt++;
+    dev->dd_Library.lib_Flags &= ~LIBF_DELEXP;
+out:
+    ReleaseSemaphore(&openlock);
+    dev->dd_Library.lib_OpenCnt--;
+}
+
+static BPTR do_expunge(struct Device *dev)
+{
+    BPTR seg;
+    int i;
+    if (dev->dd_Library.lib_OpenCnt) { dev->dd_Library.lib_Flags |= LIBF_DELEXP; return 0; }
+    stop_task();
+    for (i = 0; i < MAX_UNITS; i++)
+        if (units[i]) { FreeMem(units[i], sizeof(struct GVUnit)); units[i] = NULL; }
+    seg = seglist;
+    Remove(&dev->dd_Library.lib_Node);
+    FreeMem((UBYTE *)dev - dev->dd_Library.lib_NegSize,
+            dev->dd_Library.lib_NegSize + dev->dd_Library.lib_PosSize);
+    return seg;
+}
+
+BPTR gv_close(REG(a1, struct IOStdReq *io), REG(a6, struct Device *dev))
+{
+    struct GVUnit *un = gv_ours(io->io_Unit) ? (struct GVUnit *)io->io_Unit : NULL;
+    io->io_Device = (struct Device *)-1;
+    io->io_Unit = (struct Unit *)-1;
+    if (un) un->u.unit_OpenCnt--;
+    if (!--dev->dd_Library.lib_OpenCnt && (dev->dd_Library.lib_Flags & LIBF_DELEXP))
+        return do_expunge(dev);
+    return 0;
+}
+
+BPTR gv_expunge(REG(a6, struct Device *dev))
+{
+    return do_expunge(dev);
+}
+
+ULONG gv_null(void) { return 0; }
+
+void gv_beginio(REG(a1, struct IOStdReq *io), REG(a6, struct Device *dev))
+{
+    io->io_Message.mn_Node.ln_Type = NT_MESSAGE;
+    io->io_Error = 0;
+    if (io->io_Command == GV_PROBE || !gv_ours(io->io_Unit)) {
+        io->io_Error = io->io_Command == GV_PROBE ? IOERR_NOCMD : TDERR_BadUnitNum;
+        reply(io);
+        return;
+    }
+    if (io->io_Command == TD_ADDCHANGEINT)
+        io->io_Flags &= ~IOF_QUICK;         /* it stays with us until TD_REMCHANGEINT */
+    if (needs_task(io->io_Command) && cmdport) {
+        io->io_Flags &= ~IOF_QUICK;
+        PutMsg(cmdport, &io->io_Message);
+        return;
+    }
+    perform(io);                            /* quick: answered here */
+}
+
+LONG gv_abortio(REG(a1, struct IOStdReq *io), REG(a6, struct Device *dev))
+{
+    /* a TD_ADDCHANGEINT request is the only one that waits; the rest finish */
+    if (io->io_Command == TD_ADDCHANGEINT && gv_ours(io->io_Unit)) {
+        struct GVUnit *un = (struct GVUnit *)io->io_Unit;
+        struct Node *n;
+        int pending = 0;
+        Forbid();
+        for (n = un->chgints.lh_Head; n->ln_Succ; n = n->ln_Succ)
+            if (n == &io->io_Message.mn_Node) { Remove(n); pending = 1; break; }
+        Permit();
+        if (pending) {
+            io->io_Error = IOERR_ABORTED;
+            ReplyMsg(&io->io_Message);
+        }
+    }
+    return 0;
+}
+
+static const APTR vectors[] = {
+    (APTR)gv_open, (APTR)gv_close, (APTR)gv_expunge, (APTR)gv_null,
+    (APTR)gv_beginio, (APTR)gv_abortio, (APTR)-1
+};
+
+/* called from start.S with the segment list */
+struct Device *gv_init(REG(d0, BPTR seg))
+{
+    struct Device *dev;
+    SysBase = *(struct ExecBase **)4;
+    if (SysBase->LibNode.lib_Version < 37) return NULL;     /* CachePreDMA, MEMF_24BITDMA */
+    dev = (struct Device *)MakeLibrary((APTR)vectors, NULL, NULL, sizeof(struct Device), 0);
+    if (!dev) return NULL;
+    seglist = seg;
+    InitSemaphore(&openlock);
+    dev->dd_Library.lib_Node.ln_Type = NT_DEVICE;
+    dev->dd_Library.lib_Node.ln_Name = (char *)gv_devname;
+    dev->dd_Library.lib_Flags = LIBF_SUMUSED | LIBF_CHANGED;
+    dev->dd_Library.lib_Version = 1;
+    dev->dd_Library.lib_Revision = 0;
+    dev->dd_Library.lib_IdString = (APTR)gv_idstring;
+    gvdev = dev;
+    AddDevice(dev);
+    return dev;
+}

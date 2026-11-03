@@ -136,6 +136,19 @@ struct GVUnit {
 
 /* private commands to the driver task */
 #define GV_PROBE    0x7fe0          /* io_Offset = unit number; io_Data <- the unit or NULL */
+#define GV_STATS    0x7ff0          /* io_Data/io_Length: a GVStats to fill; the counters start over */
+
+/* what the driver did since the last GV_STATS (tools/gvstat) */
+struct GVStats {
+    ULONG cmds;             /* select-and-transfers started (resumes included) */
+    ULONG isr_calls;        /* INT2 server calls */
+    ULONG isr_ours;         /* ... with the board's interrupt pending */
+    ULONG bsy_spins;        /* chip-busy polls before a command */
+    ULONG waits;            /* Wait() calls in wait_int */
+    ULONG bounced;          /* commands through the bounce buffer */
+    ULONG timeouts;
+};
+static struct GVStats stats;
 
 /* ---- state -------------------------------------------------------------- */
 
@@ -155,6 +168,7 @@ static volatile UBYTE irq_csr, irq_new;
 static UWORD cntr_on;               /* CNTR while idle: interrupts on */
 static volatile UWORD cntr_cur;     /* CNTR as it is now (the direction during a DMA) */
 static ULONG ticks;                 /* POLL_SECS periods since the task started */
+static UBYTE copyback, caches;      /* a 68040/060; a 68020 or up */
 static ULONG absent_at[7];          /* ticks + 1 when an id did not answer; 0 = not marked */
 static UBYTE noboard;               /* the task found no board: don't try again */
 
@@ -172,6 +186,22 @@ void *memset(void *d, int c, unsigned long n)
     UBYTE *a = d;
     while (n--) *a++ = (UBYTE)c;
     return d;
+}
+
+/* bounce copies: a 68020 and up reads and writes longs at any address, so
+ * an odd buffer goes by the long too; a 68000 takes exec's CopyMem, which
+ * falls back to bytes there */
+static void bcopy_any(const void *s, void *d, ULONG n)
+{
+    if (SysBase->AttnFlags & AFF_68020) {
+        const ULONG *a = s;
+        ULONG *b = d;
+        const UBYTE *c;
+        UBYTE *e;
+        for (; n >= 16; n -= 16) { *b++ = *a++; *b++ = *a++; *b++ = *a++; *b++ = *a++; }
+        for (c = (const UBYTE *)a, e = (UBYTE *)b; n; n--) *e++ = *c++;
+    } else
+        CopyMem((APTR)s, d, n);
 }
 
 static ULONG be32(const UBYTE *p) { return ((ULONG)p[0] << 24) | ((ULONG)p[1] << 16) | ((ULONG)p[2] << 8) | p[3]; }
@@ -252,7 +282,9 @@ static int wd_there(void)
  * (reading it clears the chip's interrupt) goes to the task. */
 ULONG gv_isr_c(void)
 {
+    stats.isr_calls++;
     if (!(CNTR & CNTR_INTPEND)) return 0;
+    stats.isr_ours++;
     if (SASR & ASR_INT) {
         irq_csr = wd_r(WD_STATUS);
         irq_new = 1;
@@ -328,25 +360,34 @@ static ULONG budget(UBYTE op)
     return 10;
 }
 
-/* the next interrupt from the chip, or CSR_NONE after secs */
+/* The watchdog: a one-second timer that always runs, so a command needs no
+ * timer request of its own (starting and aborting one per command cost a
+ * small read about a third of its time). */
+static volatile ULONG wd_secs;
+
+static void watchdog(void)
+{
+    if (!GetMsg(tmo->tr_node.io_Message.mn_ReplyPort)) return;
+    wd_secs++;
+    tmo->tr_node.io_Command = TR_ADDREQUEST;
+    tmo->tr_time.tv_secs = 1;
+    tmo->tr_time.tv_micro = 0;
+    SendIO((struct IORequest *)tmo);
+}
+
+/* the next interrupt from the chip, or CSR_NONE after secs (to secs + 1) */
 static UBYTE wait_int(ULONG secs)
 {
+    ULONG t0 = wd_secs;
     UBYTE c;
-    tmo->tr_node.io_Command = TR_ADDREQUEST;
-    tmo->tr_time.tv_secs = secs;
-    tmo->tr_time.tv_micro = 0;
-    SetSignal(0, tmomask);
-    SendIO((struct IORequest *)tmo);
     for (;;) {
         Disable();
-        if (irq_new) { irq_new = 0; c = irq_csr; Enable(); break; }
+        if (irq_new) { irq_new = 0; c = irq_csr; Enable(); return c; }
         Enable();
-        if (CheckIO((struct IORequest *)tmo)) { c = CSR_NONE; break; }
-        Wait(intmask | tmomask);
+        if (wd_secs - t0 > secs) { stats.timeouts++; return CSR_NONE; }
+        stats.waits++;
+        if (Wait(intmask | tmomask) & tmomask) watchdog();
     }
-    if (!CheckIO((struct IORequest *)tmo)) AbortIO((struct IORequest *)tmo);
-    WaitIO((struct IORequest *)tmo);
-    return c;
 }
 
 static void dma_go(UBYTE *p, int out)
@@ -370,7 +411,8 @@ static void sat(UBYTE ph)
     Disable();
     irq_new = 0;
     SetSignal(0, intmask);
-    while (SASR & (ASR_BSY | ASR_CIP)) ;
+    while (SASR & (ASR_BSY | ASR_CIP)) stats.bsy_spins++;
+    stats.cmds++;
     wd_w(WD_PHASE, ph);
     wd_w(WD_COMMAND, CMD_SEL_ATN_XFER);
     Enable();
@@ -395,14 +437,18 @@ static int run_cmd(int id, int lun, const UBYTE *cdb, int cdblen,
 
     *actual = 0;
     if (len && (((ULONG)data & 1) || (ULONG)data + len > DMA_LIMIT)) {
+        stats.bounced++;
         if (len <= BOUNCE_SIZE) dma = bounce;
         else if ((dma = AllocMem(len, MEMF_24BITDMA | MEMF_PUBLIC))) own = 1;
         else return GV_NOMEM;
-        if (out) memcpy(dma, data, len);
+        if (out) bcopy_any(data, dma, len);
     }
     DBG({ dbg_s("scsi "); dbg_x(id, 1); dbg_c(' '); for (i = 0; i < cdblen; i++) dbg_x(cdb[i], 2);
           dbg_s(" len "); dbg_x(len, 8); dbg_s(out ? " out\r\n" : " in\r\n"); });
-    if (len) { plen = len; CachePreDMA(dma, &plen, out ? DMA_ReadFromRAM : 0); dma_go(dma, out); }
+    if (len) {
+        if (copyback) { plen = len; CachePreDMA(dma, &plen, out ? DMA_ReadFromRAM : 0); }
+        dma_go(dma, out);
+    }
     Disable();
     wd_w(WD_OWN_ID, (UBYTE)cdblen);                 /* the CDB size, for groups the chip doesn't know */
     /* all 12 CDB registers: the chip sends as many as the group says, and a
@@ -440,9 +486,13 @@ static int run_cmd(int id, int lun, const UBYTE *cdb, int cdblen,
     }
     if (len) {
         dma_stop();
-        plen = len;
-        CachePostDMA(dma, &plen, out ? DMA_ReadFromRAM : 0);
-        if (dma != data && !out) memcpy(data, dma, got);
+        /* the caches: a 68040/060's copyback cache needs the full calls; a
+         * 68020/030's is write-through, so after a read one CacheClearU()
+         * drops the stale lines - exec's CachePostDMA walks the buffer and
+         * cost a 256 KB read a third of the CPU (WinUAE, A530) */
+        if (copyback) { plen = len; CachePostDMA(dma, &plen, out ? DMA_ReadFromRAM : 0); }
+        else if (!out && caches) CacheClearU();
+        if (dma != data && !out) bcopy_any(dma, data, got);
         if (own) FreeMem(dma, len);
     }
     *actual = got;
@@ -893,6 +943,10 @@ static void task_main(void)
         tmomask = 1UL << mport->mp_SigBit;
         task = FindTask(NULL);
         if (board_up()) {
+            tmo->tr_node.io_Command = TR_ADDREQUEST;    /* the watchdog */
+            tmo->tr_time.tv_secs = 1;
+            tmo->tr_time.tv_micro = 0;
+            SendIO((struct IORequest *)tmo);
             /* the poll timer (no timer: no change notification, the rest works) */
             tport = CreateMsgPort();
             tr = tport ? (struct timerequest *)CreateIORequest(tport, sizeof(*tr)) : NULL;
@@ -922,7 +976,8 @@ static void task_main(void)
         return;
     }
     for (;;) {
-        ULONG got = Wait((1UL << sig) | tmask);
+        ULONG got = Wait((1UL << sig) | tmask | tmomask);
+        if (got & tmomask) watchdog();
         if (tr && (got & tmask) && GetMsg(tport)) {
             poll_units();
             tr->tr_node.io_Command = TR_ADDREQUEST;
@@ -940,6 +995,8 @@ static void task_main(void)
                 }
                 if (tport) DeleteMsgPort(tport);
                 board_down();
+                AbortIO((struct IORequest *)tmo);
+                WaitIO((struct IORequest *)tmo);
                 CloseDevice((struct IORequest *)tmo);
                 DeleteIORequest((struct IORequest *)tmo);
                 DeleteMsgPort(mport);
@@ -1082,6 +1139,15 @@ void gv_beginio(REG(a1, struct IOStdReq *io), REG(a6, struct Device *dev))
 {
     io->io_Message.mn_Node.ln_Type = NT_MESSAGE;
     io->io_Error = 0;
+    if (io->io_Command == GV_STATS) {
+        if (io->io_Data && io->io_Length >= sizeof(stats)) {
+            memcpy(io->io_Data, &stats, sizeof(stats));
+            io->io_Actual = sizeof(stats);
+        }
+        memset(&stats, 0, sizeof(stats));
+        reply(io);
+        return;
+    }
     if (io->io_Command == GV_PROBE || !gv_ours(io->io_Unit)) {
         io->io_Error = io->io_Command == GV_PROBE ? IOERR_NOCMD : TDERR_BadUnitNum;
         reply(io);
@@ -1127,6 +1193,8 @@ struct Device *gv_init(REG(d0, BPTR seg))
     struct Device *dev;
     SysBase = *(struct ExecBase **)4;
     if (SysBase->LibNode.lib_Version < 37) return NULL;     /* CachePreDMA, MEMF_24BITDMA */
+    copyback = (SysBase->AttnFlags & AFF_68040) != 0;       /* also set on a 68060 */
+    caches = (SysBase->AttnFlags & AFF_68020) != 0;
     dev = (struct Device *)MakeLibrary((APTR)vectors, NULL, NULL, sizeof(struct Device), 0);
     if (!dev) return NULL;
     seglist = seg;
