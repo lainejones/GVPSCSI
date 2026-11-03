@@ -198,6 +198,7 @@ static UBYTE romboot;               /* the ROM's mount at boot: no task, polled 
 static struct IOStdReq *volatile fast_io;   /* the request in flight on the fast path */
 static ULONG fast_t0, fast_len;
 static UBYTE fast_out;
+static struct SCSICmd *fast_sc;     /* an HD_SCSICMD on the fast path (direct SCSI reads/writes) */
 static volatile UBYTE chip_busy;    /* the task is in a command */
 static volatile UBYTE need_reset;   /* the fast path left the chip in doubt: reset before the next command */
 #define FAST_SECS 10
@@ -338,8 +339,17 @@ static void fast_finish(UBYTE csr)
     if (st != 0) { fast_fallback(io); return; }
     dma_stop();
     if (!fast_out && caches) CacheClearU();
-    io->io_Actual = got;
-    io->io_Error = got == fast_len ? 0 : TDERR_NotSpecified;
+    if (fast_sc) {                          /* as scsicmd() reports a clean command */
+        fast_sc->scsi_Actual = got;
+        fast_sc->scsi_CmdActual = 10;
+        fast_sc->scsi_SenseActual = 0;
+        fast_sc->scsi_Status = 0;
+        io->io_Actual = sizeof(struct SCSICmd);
+        io->io_Error = 0;
+    } else {
+        io->io_Actual = got;
+        io->io_Error = got == fast_len ? 0 : TDERR_NotSpecified;
+    }
     stats.fast++;
     ReplyMsg(&io->io_Message);
     if (task) Signal(task, intmask);
@@ -1293,18 +1303,34 @@ ULONG gv_null(void) { return 0; }
 static int fast_start(struct IOStdReq *io)
 {
     struct GVUnit *un = (struct GVUnit *)io->io_Unit;
+    struct SCSICmd *sc = NULL;
     ULONG hi = 0, lo = io->io_Offset, len = io->io_Length, lba, nblk, bs, b;
     UBYTE *data = io->io_Data, cdb[10];
     int out, sh = 0, i;
 
+    if (copyback || !cmdport) return 0;
     switch (io->io_Command) {
     case CMD_READ:                                  out = 0; break;
     case TD_READ64:  case NSCMD_TD_READ64:  hi = io->io_Actual; out = 0; break;
     case CMD_WRITE:                                 out = 1; break;
     case TD_WRITE64: case NSCMD_TD_WRITE64: hi = io->io_Actual; out = 1; break;
+    case HD_SCSICMD:
+        /* direct SCSI (PFS3's PDS mode, say): a READ(10) or WRITE(10) from
+         * the program, with its own data; the target checks the range */
+        sc = (struct SCSICmd *)io->io_Data;
+        if (len < sizeof(*sc) || !sc || sc->scsi_CmdLength != 10 || !sc->scsi_Command ||
+            (sc->scsi_Command[0] != 0x28 && sc->scsi_Command[0] != 0x2a) || sc->scsi_Length > 0xffffff)
+            return 0;
+        out = !(sc->scsi_Flags & SCSIF_READ);
+        if ((sc->scsi_Command[0] == 0x2a) != out) return 0;
+        data = (UBYTE *)sc->scsi_Data;
+        len = sc->scsi_Length;
+        if (!len || ((ULONG)data & 1) || (ULONG)data + len > DMA_LIMIT) return 0;
+        memcpy(cdb, sc->scsi_Command, 10);
+        goto go;
     default: return 0;
     }
-    if (copyback || !cmdport || un->removable || !(bs = un->bsize) || !un->blocks || (bs & (bs - 1)))
+    if (un->removable || !(bs = un->bsize) || !un->blocks || (bs & (bs - 1)))
         return 0;
     if (!len || len % bs || len > CHUNK || ((ULONG)data & 1) || (ULONG)data + len > DMA_LIMIT || lo % bs)
         return 0;
@@ -1316,6 +1342,7 @@ static int fast_start(struct IOStdReq *io)
     cdb[0] = out ? 0x2a : 0x28; cdb[1] = 0;
     cdb[2] = (UBYTE)(lba >> 24); cdb[3] = (UBYTE)(lba >> 16); cdb[4] = (UBYTE)(lba >> 8); cdb[5] = (UBYTE)lba;
     cdb[6] = 0; cdb[7] = (UBYTE)(nblk >> 8); cdb[8] = (UBYTE)nblk; cdb[9] = 0;
+go:
     /* only when nothing is queued or running: requests complete in the
      * order they were given (a flush or an update stays behind the
      * reads and writes before it) */
@@ -1323,6 +1350,7 @@ static int fast_start(struct IOStdReq *io)
     if (fast_io || chip_busy || need_reset || cmdport->mp_MsgList.lh_Head->ln_Succ ||
         (SASR & (ASR_BSY | ASR_CIP))) { Enable(); return 0; }
     fast_io = io;
+    fast_sc = sc;
     fast_len = len;
     fast_out = (UBYTE)out;
     fast_t0 = wd_secs;

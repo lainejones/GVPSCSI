@@ -98,3 +98,9 @@ one, so requests complete in the order given (devsoak's flush gate caught
 a CMD_FLUSH overtaking an earlier read before that; PASS after). The gate
 costs nothing measurable (second run: 1030 / 6892 / 24714 / 73792 /
 149674 KB/s).
+
+Direct SCSI (1.0b4): an HD_SCSICMD carrying a READ(10) or WRITE(10) with
+a DMA-reachable buffer takes the fast path too (PFS3's PDS mode, HDToolBox
+reads), so a PDS\3 partition is as fast as a PFS\1 one. A command that
+ends with CHECK CONDITION is handed to the task and redone there, which
+gives the program its sense data (flysuite: 9 of 5,303 such commands).
