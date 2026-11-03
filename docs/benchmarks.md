@@ -37,3 +37,28 @@ TD_GETGEOMETRY (gvbench falls back to READ CAPACITY there).
 
 Run-to-run spread in WinUAE is large without cycle-exact (2x); only the
 cycle-exact configs are comparable.
+
+## PFS3 partition, 2026-11-03
+
+The same GV1, now PFS\1 (pfs3aio 18.5 loaded from the RDB; 4.15 loads it
+from the RDB too). Raw reads repeated for reference, 1.0b3 driver.
+
+| request | 4.15 read KB/s | 4.15 CPU free | 1.0b3 read KB/s | 1.0b3 CPU free |
+|---|---|---|---|---|
+| 512 | 497 | 20% | 568 | 5% |
+| 4 KB | 3505 | 39% | 4184 | 7% |
+| 16 KB | 14906 | 28% | 15168 | 20% |
+| 64 KB | 44806 | 67% | 48837 | 47% |
+| 256 KB | 106545 | 100% | 117077 | 96% |
+
+| PFS3 files | 4.15 | 1.0b3 |
+|---|---|---|
+| write 4 MB | 15633 KB/s (23% free) | 15814 KB/s (15% free) |
+| read 4 MB | 34711 KB/s (41% free) | 36571 KB/s (28% free) |
+| create 200 x 4 KB | 143 /s | 157 /s |
+| read 200 x 4 KB | 194 /s | 221 /s |
+| delete 200 | 267 /s | 323 /s |
+
+PFS3 reads files at more than twice FFS's rate on this driver (36.5 vs
+15.6 MB/s). The picture is the same as with FFS: throughput 5-10% ahead of
+4.15 across the board, 4.15 keeps more CPU free while waiting.
