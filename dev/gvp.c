@@ -151,7 +151,16 @@ struct GVStats {
     ULONG timeouts;
     ULONG romstep;          /* how far the ROM's boot-time mount got (gv_rommount) */
     ULONG rommounted;       /* partitions it put on the boot list */
+    ULONG romnode_type;     /* our first boot node's ln_Type (+$100) as AddBootNode left it, and */
+    ULONG romnode_name;     /* its ln_Name: strap boots from NT_BOOTNODE nodes */
+    ULONG romnode_addr;     /* the node itself */
+    ULONG open1_type;       /* the same node at the first open after the ROM's mount (strap's) */
+    ULONG open1_name;
+    ULONG scan_nodes;       /* what the scan at the end of the ROM's mount saw: nodes on the list, */
+    ULONG scan_startup;     /* the first one's dn_Startup, and */
+    ULONG scan_dev;         /* the first 4 bytes of its device name BSTR */
 };
+static struct BootNode *rom_bn;
 static struct GVStats stats;
 
 /* ---- state -------------------------------------------------------------- */
@@ -1130,9 +1139,18 @@ void gv_open(REG(a1, struct IOStdReq *io), REG(d0, ULONG unitnum), REG(d1, ULONG
     int id = unitnum % 10, lun = unitnum / 10;
 
     dev->dd_Library.lib_OpenCnt++;          /* no expunge while we may Wait() */
+    if (rom_bn && !romboot && !stats.open1_type) {
+        stats.open1_type = rom_bn->bn_Node.ln_Type | 0x100;
+        stats.open1_name = (ULONG)rom_bn->bn_Node.ln_Name;
+    }
     ObtainSemaphore(&openlock);
     io->io_Error = IOERR_OPENFAIL;
-    if (!romboot && !start_task()) goto out;
+    /* the task, when it can start; without one (the ROM's mount, strap
+     * opening the boot partition before timer.device is up, ...) the
+     * driver works in the caller's context, polling, as at boot. The next
+     * open tries the task again. */
+    if (!romboot) start_task();
+    if (!cmdport && !board_ready && !board_init(NULL)) goto out;
     io->io_Error = TDERR_BadUnitNum;
     if (id > 6 || lun > 7) goto out;
     if (!(un = units[unitnum])) {
@@ -1140,7 +1158,7 @@ void gv_open(REG(a1, struct IOStdReq *io), REG(d0, ULONG unitnum), REG(d1, ULONG
         memset(&p, 0, sizeof(p));
         p.io_Command = GV_PROBE;
         p.io_Offset = unitnum;
-        if (romboot) probe(&p); else to_task(&p);
+        if (cmdport) to_task(&p); else probe(&p);
         if (!(un = p.io_Data)) goto out;
     }
     un->u.unit_OpenCnt++;
@@ -1260,6 +1278,38 @@ static void gv_rommount(struct ConfigDev *cd)
             if (r > 0) stats.rommounted += r;
         }
         stats.romstep = 5;
+        /* 3.2's AddBootNode leaves the node with ln_Type 0, ADNF_STARTPROC
+         * in bn_Flags and the partition's name in ln_Name, and strap passes
+         * it over; GVP's 4.15 (and strap's own floppy nodes) carry
+         * NT_BOOTNODE, no flags and the board's ConfigDev. Ours get the same
+         * (what AddBootNode left is recorded for gvstat). */
+        {
+            struct BootNode *bn;
+            Forbid();
+            for (bn = (struct BootNode *)ExpansionBase->MountList.lh_Head; bn->bn_Node.ln_Succ;
+                 bn = (struct BootNode *)bn->bn_Node.ln_Succ) {
+                struct DeviceNode *dn = (struct DeviceNode *)bn->bn_DeviceNode;
+                struct FileSysStartupMsg *f = dn && (ULONG)dn->dn_Startup > 0x1000 ? (struct FileSysStartupMsg *)BADDR(dn->dn_Startup) : NULL;
+                const UBYTE *nm = f ? (const UBYTE *)BADDR(f->fssm_Device) : NULL;
+                int k, same = nm && (nm[0] == 14 || nm[0] == 15);     /* MakeDosNode's copy counts the NUL */
+                if (!stats.scan_nodes++) {
+                    stats.scan_startup = dn ? (ULONG)dn->dn_Startup : 0xdead;
+                    stats.scan_dev = nm ? ((ULONG)nm[0] << 24 | (ULONG)nm[1] << 16 | (ULONG)nm[2] << 8 | nm[3]) : 0xbad;
+                }
+                for (k = 0; same && k < 14; k++) if (nm[1 + k] != gv_devname[k]) same = 0;
+                if (!same) continue;
+                if (!stats.romnode_type) {
+                    stats.romnode_type = bn->bn_Node.ln_Type | 0x100;
+                    stats.romnode_name = (ULONG)bn->bn_Node.ln_Name;
+                    stats.romnode_addr = (ULONG)bn;
+                    rom_bn = bn;
+                }
+                bn->bn_Node.ln_Type = NT_BOOTNODE;
+                bn->bn_Node.ln_Name = (char *)cd;
+                bn->bn_Flags = 0;
+            }
+            Permit();
+        }
         CloseLibrary((struct Library *)ExpansionBase);
     }
     romboot = 0;

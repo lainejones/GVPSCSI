@@ -35,9 +35,9 @@ _gv_devname:
 
     .globl  _gv_idstring
 _gv_idstring:
-    .ascii  "gvpscsi.device 1.0b2 (3.11.2026)"
+    .ascii  "gvpscsi.device 1.0b3 (3.11.2026)"
     .byte   13,10,0
-    .ascii  "$VER: gvpscsi.device 1.0b2 (3.11.2026) GVP Series II SCSI driver"
+    .ascii  "$VER: gvpscsi.device 1.0b3 (3.11.2026) GVP Series II SCSI driver"
     .byte   0
     .even
 

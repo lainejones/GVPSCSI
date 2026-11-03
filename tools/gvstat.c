@@ -13,7 +13,8 @@
 
 static const char ver[] __attribute__((used)) = "$VER: gvstat 1.1 (3.11.2026) GVPSCSI";
 
-struct GVStats { ULONG cmds, isr_calls, isr_ours, bsy_spins, waits, bounced, timeouts, romstep, rommounted; };
+struct GVStats { ULONG cmds, isr_calls, isr_ours, bsy_spins, waits, bounced, timeouts, romstep, rommounted,
+                 romnode_type, romnode_name, romnode_addr, open1_type, open1_name, scan_nodes, scan_startup, scan_dev; };
 
 int main(void)
 {
@@ -35,10 +36,16 @@ int main(void)
             printf("gvstat: this gvpscsi.device has no counters (or older ones)\n");
         else
             printf("commands %lu  INT2 calls %lu (ours %lu)  busy polls %lu  waits %lu  bounced %lu  timeouts %lu\n"
-                   "ROM mount: step %lu (0 none, 1 entered, 2 buffer, 3 board, 4 expansion, 5 done), %lu partition(s)\n",
+                   "ROM mount: step %lu (0 none, 1 entered, 2 buffer, 3 board, 4 expansion, 5 done), %lu partition(s);"
+                   " boot node $%08lx as AddBootNode left it: type $%lx name $%08lx; at the first open after: type $%lx name $%08lx\n",
                    (unsigned long)st.cmds, (unsigned long)st.isr_calls, (unsigned long)st.isr_ours,
                    (unsigned long)st.bsy_spins, (unsigned long)st.waits, (unsigned long)st.bounced,
-                   (unsigned long)st.timeouts, (unsigned long)st.romstep, (unsigned long)st.rommounted);
+                   (unsigned long)st.timeouts, (unsigned long)st.romstep, (unsigned long)st.rommounted,
+                   (unsigned long)st.romnode_addr, (unsigned long)st.romnode_type, (unsigned long)st.romnode_name,
+                   (unsigned long)st.open1_type, (unsigned long)st.open1_name);
+        if (io->io_Actual == sizeof(st))
+            printf("ROM scan: %lu node(s); first: dn_Startup $%08lx device BSTR starts $%08lx\n",
+                   (unsigned long)st.scan_nodes, (unsigned long)st.scan_startup, (unsigned long)st.scan_dev);
         CloseDevice((struct IORequest *)io);
     }
     if (io) DeleteIORequest((struct IORequest *)io);

@@ -4,7 +4,7 @@ CC      = m68k-amigaos-gcc
 CFLAGS  = -m68000 -Os -noixemul -Wall -Wno-pointer-sign -fomit-frame-pointer $(if $(DEBUG),-DGVDEBUG)
 OUT     = out
 
-all: $(OUT)/gvpscsi.device $(OUT)/gvbench $(OUT)/gvstat $(OUT)/gvpscsi.rom
+all: $(OUT)/gvpscsi.device $(OUT)/gvbench $(OUT)/gvstat $(OUT)/resmods $(OUT)/gvpscsi.rom
 
 # 68000: the A530 is an A500 board, the HC+8 sits in 68000 A2000s too
 $(OUT)/gvpscsi.device: dev/start.S dev/gvp.c dev/rdbmountcore.h
@@ -29,3 +29,8 @@ $(OUT)/gvstat: tools/gvstat.c
 $(OUT)/gvpscsi.rom: rom/diag.S $(OUT)/gvpscsi.device tools/mkrom.py
 	$(CC) -m68000 -nostartfiles -nostdlib -s -o $(OUT)/rom.hunk rom/diag.S
 	python3 tools/mkrom.py $(OUT)/rom.hunk $@
+
+# test aid: the Kickstart's resident modules in init order
+$(OUT)/resmods: tools/resmods.c
+	@mkdir -p $(OUT)
+	$(CC) -m68000 -Os -noixemul -Wall -Wno-pointer-sign -s -o $@ $<
