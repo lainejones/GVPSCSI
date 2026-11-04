@@ -34,6 +34,28 @@ the A500's A530.
 
 Unit number = SCSI ID + 10 x LUN (ID 0-6, LUN 0-7).
 
+## Drives over 4 GB, and direct SCSI
+
+The old 32-bit commands (CMD_READ, CMD_WRITE) give a byte offset, so they
+stop at 4 GB. GVP's 4.15 driver knows nothing else, which is why a big drive
+on it needs a file system in direct-SCSI mode (PFS3 as `PDS\3`) to reach
+past 4 GB.
+
+gvpscsi.device also takes the 64-bit commands, both TD64 (`TD_READ64`, ...)
+and NSD (`NSCMD_TD_READ64`, ...), and every transfer goes to the drive as
+READ(10) / WRITE(10) with a 32-bit block number. So:
+
+- A drive or partition can be up to **2 TB** (with 512-byte blocks).
+- **Direct SCSI is no longer needed** to get past 4 GB. FFS on OS 3.2 and
+  PFS3 (`PFS\3`) use TD64/NSD on their own.
+- **Direct SCSI still works**, and is as fast: an HD_SCSICMD carrying a
+  READ(10) or WRITE(10) takes the same fast path, so an existing `PDS\3`
+  partition made under 4.15 can stay as it is.
+
+A fixed disk that answers a transfer with UNIT ATTENTION gets the transfer
+once more before an error is reported; under 4.15 that error reaches the
+file system (PFS3's read error 172 on the A500).
+
 ## Files
 
 | | |
