@@ -1,0 +1,83 @@
+# GVPSCSI
+
+A new driver and boot ROM for GVP's Series II SCSI controllers: the A530 (A500
+side-car), the A2000 HC+8, and the SCSI part of the G-Force and Combo
+accelerators. It replaces GVP's `gvpscsi.device` 4.15 and its EPROM.
+
+**Status: beta (1.0b4).** Driver and ROM boot are tested in WinUAE (A500 + A530,
+Kickstart/OS 3.2.3, FFS and PFS3). Benchmarks on the real A500 have so far been
+run only with GVP's 4.15 driver. The next step is burning the ROM onto an EPROM for
+the A500's A530.
+
+## What it does
+
+- **gvpscsi.device**: drives the board's WD33C93 SCSI chip and GVP's DMA
+  controller. Each command is one select-and-transfer; the driver sleeps on
+  the board's interrupt (INT2) while it runs instead of polling the chip.
+- **The fast path**: an ordinary read or write of whole blocks into memory the
+  DMA can reach is started straight from the calling task and finished in
+  the interrupt handler, without a trip through the driver task. Everything else
+  (odd or unreachable buffers, errors, 64-bit commands, probes) goes through
+  the driver task, which also takes over any fast request that does not
+  complete cleanly. Requests always complete in the order they were sent.
+- **Buffers anywhere**: the DMA reaches only the low 16 MB and only even
+  addresses. Other buffers (an odd address, an accelerator's 32-bit RAM) go
+  through the driver's own 32 KB bounce buffer, so any buffer works.
+- **Commands**: CMD_READ/WRITE, TD_FORMAT, the 64-bit TD_* and NSCMD_TD_*
+  commands, HD_SCSICMD (direct SCSI, including PFS3's PDS mode and
+  HDToolBox), TD_GETGEOMETRY, NSCMD_DEVICEQUERY, change interrupts, eject,
+  write-protect state and a watchdog timer for commands that never finish.
+- **The board ROM**: a DiagArea that loads the driver at boot, mounts the
+  drive's partitions from its RDB and boots from them. File systems kept in
+  the RDB (PFS3, for example) are loaded by the ROM's own hunk loader, so a
+  PFS3 boot partition works without a file system in Kickstart.
+
+Unit number = SCSI ID + 10 x LUN (ID 0-6, LUN 0-7).
+
+## Files
+
+| | |
+|---|---|
+| `dev/gvp.c`, `dev/start.S` | the driver |
+| `dev/rdbmountcore.h` | RDB reading, hunk loading and mounting, shared by the ROM and the tools |
+| `rom/diag.S` | the board ROM's DiagArea and loader |
+| `tools/mkrom.py` | turns the linked ROM into `gvpscsi.rom` (16 KB) and `gvpscsi-27C256.bin` (the 16 KB twice, for a 27C256) |
+| `tools/gvbench.c` | speed by request size, the CPU left free meanwhile, DOS file tests; `LOG=` appends to a file |
+| `tools/gvstat.c` | the driver's counters: commands, interrupts, bounces, fast path, ROM mount progress |
+| `tools/rdbseg.c` | what the ROM would do with a drive's RDB: partitions, file systems, loaded both ways and compared. Run it under the old ROM before burning |
+| `tools/bootnodes.c`, `resmods.c`, `segtest.c`, `gvrom.c` | test aids for the ROM build |
+| `tools/rdbfs.py` | puts a file system into an HDF's RDB, as HDToolBox does (host side) |
+| `docs/benchmarks.md` | WinUAE and real-A500 numbers |
+
+## Building
+
+Under WSL with amiga-gcc (Bebbo):
+
+```
+PATH=/opt/amiga/bin:$PATH make
+```
+
+`out/` then holds `gvpscsi.device`, the tools, `gvpscsi.rom` and
+`gvpscsi-27C256.bin`. `make DEBUG=1` builds a driver with debug output.
+Everything is built for the 68000: the A530 is an A500 board, and the HC+8
+sits in 68000 A2000s too.
+
+## Mount parameters
+
+The driver handles any buffer itself, so no setting is needed for it to
+work. For speed:
+
+- **MaxTransfer**: `0x7FFFFFFF`, or any large value. The driver splits big
+  requests itself (8 MB a command).
+- **Mask**: `0xFFFFFFFE` on an A530 or a 68000 A2000, where all RAM is within
+  the DMA's 16 MB (`0xFFFFFFFF` works too; an odd buffer then goes through
+  the bounce buffer). With an accelerator that has 32-bit RAM above 16 MB,
+  use `0x00FFFFFE`, so the file system keeps transfers where the DMA reaches
+  them instead of every one going through the 32 KB bounce buffer.
+- **BufMemType**: `0` or `1` (any memory) when all RAM is in reach. With
+  32-bit RAM above 16 MB, use memory the DMA reaches for the file system's
+  own buffers: `0x200` (MEMF_24BITDMA, OS 3.x) or `3` (chip).
+
+## Licence
+
+GPL-3.0-only, see `LICENSE`.
