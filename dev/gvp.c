@@ -1488,11 +1488,14 @@ static int starts(const UBYTE *p, const char *s)
     return 1;
 }
 
+#include "cdfs.h"
+
 /* The ROM's mount, a CD-ROM drive: a boot node (CD0, CD1, ...) when the
  * disc in it is a bootable Amiga one - the System ID of its ISO 9660
  * primary volume descriptor is "CDTV" or "AMIGA BOOT", as on CDTV, CD32 and
- * AmigaOS 3.2 discs - and a CD file system is there: one Kickstart has, or
- * the CDFileSystem an RDB of a drive on this board carries for 'CD01'. Any
+ * AmigaOS 3.2 discs. Its file system is the one Kickstart has for 'CD01',
+ * or the CDFileSystem an RDB of a drive on this board carries, or else the
+ * small one in here (cdfs.h). Any
  * other disc is left to the system's own CD0. The node is as OS 3.2's
  * DOSDrivers/CD0, with boot priority -1: a hard disk partition (0 as a
  * rule) boots first, the CD when there is none, or when it is picked in
@@ -1505,7 +1508,7 @@ static void rom_cd(struct ExpansionBase *ExpansionBase, struct GVUnit *un, int n
     char name[4];
     ULONG got, lba, pkt[4 + 17];
 
-    if (!fse || un->bsize != 2048) return;              /* no file system; no disc */
+    if (un->bsize != 2048) return;                      /* no disc */
     for (lba = 16; ; lba++) {                           /* the volume descriptors: the primary one */
         memset(cdb, 0, sizeof(cdb));
         cdb[0] = 0x28; cdb[5] = (UBYTE)lba; cdb[8] = 1;
@@ -1532,7 +1535,24 @@ static void rom_cd(struct ExpansionBase *ExpansionBase, struct GVUnit *un, int n
     pkt[4 + DE_DOSTYPE] = CD_DOSTYPE;
     if (!(dn = (struct DeviceNode *)MakeDosNode(pkt))) return;
     dn->dn_StackSize = 2000;
-    rm_fs_patch(dn, fse);
+    if (fse)
+        rm_fs_patch(dn, fse);
+    else {
+        /* ours: a segment that is one jump into the driver, for every drive */
+        static BPTR seg;
+        if (!seg) {
+            ULONG *m = AllocMem(16, MEMF_PUBLIC | MEMF_CLEAR);
+            if (!m) return;
+            m[0] = 16;                                  /* the segment's size, then the next one: none */
+            *(UWORD *)(m + 2) = 0x4ef9;                 /* jmp cdfs_main */
+            *(ULONG *)((UBYTE *)m + 10) = (ULONG)cdfs_main;
+            CacheClearU();
+            seg = MKBADDR(m + 1);
+        }
+        dn->dn_SegList = seg;
+        dn->dn_GlobalVec = -1;
+        dn->dn_StackSize = 8192;
+    }
     if (AddBootNode(-1, ADNF_STARTPROC, dn, NULL)) stats.rommounted++;
 }
 
@@ -1559,11 +1579,9 @@ static void gv_rommount(struct ConfigDev *cd)
             struct IOStdReq p;
             struct GVUnit *un;
             LONG r;
-            /* "last disk" in an RDB (RDBFF_LAST, RDBFF_LASTTID): the ids
-             * after it are not asked, 250 ms of selection time-out each -
-             * unless there is a CD file system: then they are, for CD-ROM
-             * drives only */
-            if (last && !rm_fs_find(SysBase, CD_DOSTYPE)) break;
+            /* "last disk" in an RDB (RDBFF_LAST, RDBFF_LASTTID): no disk
+             * after it is mounted. The ids are still asked, for CD-ROM
+             * drives (250 ms of selection time-out for each empty one) */
             memset(&p, 0, sizeof(p));
             p.io_Offset = id;
             probe(&p);                                  /* the unit stays, for the opens to come */

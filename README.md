@@ -62,35 +62,44 @@ file system (PFS3's read error 172 on the A500).
 
 ## Booting from a CD
 
-The ROM puts a CD-ROM drive on the boot list as `CD0` (`CD1`, ...) when
+The ROM puts a CD-ROM drive on the boot list as `CD0` (`CD1`, ...) when the
+disc in it is a bootable Amiga CD: the System ID of its ISO 9660 volume
+descriptor is `CDTV` or `AMIGA BOOT`, as on CDTV, CD32 and AmigaOS 3.2
+discs.
 
-- the disc in it is a bootable Amiga CD: the System ID of its ISO 9660
-  volume descriptor is `CDTV` or `AMIGA BOOT`, as on CDTV, CD32 and
-  AmigaOS 3.2 discs, and
-- a CD file system is there. The ROM has none of its own: it takes the one
-  Kickstart has for DosType `CD01` (0x43443031), or the one in the RDB of a
-  hard disk on the board. Add `L:CDFileSystem` from OS 3.2 to that disk's
-  RDB with HDToolBox ("Add/Update file systems", DosType 0x43443031) or
-  with `tools/rdbfs.py IMAGE.hdf CDFileSystem 0x43443031`. No partition
-  needs to use it.
+Nothing else is needed: the ROM has a small CD file system of its own
+(`dev/cdfs.h`). It reads plain ISO 9660 - names as they are on the disc,
+without case, directories, files, dates - which is enough to boot a CD
+and copy from it. It has no Rock Ridge, no Joliet and no audio, and it
+does not notice a changed disc: it reads the one that was in at boot.
+
+A full CD file system is used instead when there is one: the one Kickstart
+has for DosType `CD01` (0x43443031), or the one in the RDB of a hard disk
+on the board. Add `L:CDFileSystem` from OS 3.2 to that disk's RDB with
+HDToolBox ("Add/Update file systems", DosType 0x43443031) or with
+`tools/rdbfs.py IMAGE.hdf CDFileSystem 0x43443031`. No partition needs to
+use it.
 
 `CD0` gets boot priority -1, just below a hard disk partition's usual 0: with
 a bootable partition the machine boots from the hard disk as before, and
 the CD boots when there is none (a blank disk: the install case) or when it
 is picked in Kickstart's boot menu (both mouse buttons at power-on). Other
 discs, and drives without a disc, get no `CD0` from the ROM and are left to
-`DEVS:DOSDrivers/CD0`. With a CD file system present, CD-ROM drives are
-looked for at the ids after a "last disk" too.
+`DEVS:DOSDrivers/CD0`. CD-ROM drives are looked for at every id, also
+after a "last disk".
 
-Tested in WinUAE (configs `GVP cdmount`, `GVP cdboot`) with CDFileSystem
-47.26 and an image from `tools/mkiso.py`; not yet with a real drive or the
-OS 3.2 CD.
+Tested in WinUAE: with CDFileSystem 47.26 from an RDB (configs `GVP
+cdmount`, `GVP cdboot`) and with the built-in file system (`GVP cdfs`: a
+real 280 MB disc listed, files copied and compared; `GVP cdfsboot`: boots
+an image from `tools/mkiso.py`). Not yet with a real drive or the OS 3.2
+CD.
 
 ## Files
 
 | | |
 |---|---|
 | `dev/gvp.c`, `dev/start.S` | the driver |
+| `dev/cdfs.h` | the small read-only ISO 9660 file system for the ROM's CD boot |
 | `dev/rdbmountcore.h` | RDB reading, hunk loading and mounting, shared by the ROM and the tools |
 | `rom/diag.S` | the board ROM's DiagArea: unpacker and hunk loader |
 | `tools/mkrom.py` | puts the DiagArea and the packed driver together as `gvpscsi.rom` (16 KB) and `gvpscsi-27C256.bin` (the 16 KB twice, for a 27C256) |
