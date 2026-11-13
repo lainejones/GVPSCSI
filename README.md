@@ -27,7 +27,8 @@ the A500's A530.
   commands, HD_SCSICMD (direct SCSI, including PFS3's PDS mode and
   HDToolBox), TD_GETGEOMETRY, NSCMD_DEVICEQUERY, change interrupts, eject,
   write-protect state and a watchdog timer for commands that never finish.
-- **The board ROM**: a DiagArea that loads the driver at boot, mounts the
+- **The board ROM**: a DiagArea that unpacks the driver from the ROM at boot
+  (it is stored packed, which leaves about 5.6 KB of the 16 KB free), mounts the
   drive's partitions from its RDB and boots from them. File systems kept in
   the RDB (PFS3, for example) are loaded by the ROM's own hunk loader, so a
   PFS3 boot partition works without a file system in Kickstart. A drive
@@ -65,8 +66,9 @@ file system (PFS3's read error 172 on the A500).
 |---|---|
 | `dev/gvp.c`, `dev/start.S` | the driver |
 | `dev/rdbmountcore.h` | RDB reading, hunk loading and mounting, shared by the ROM and the tools |
-| `rom/diag.S` | the board ROM's DiagArea and loader |
-| `tools/mkrom.py` | turns the linked ROM into `gvpscsi.rom` (16 KB) and `gvpscsi-27C256.bin` (the 16 KB twice, for a 27C256) |
+| `rom/diag.S` | the board ROM's DiagArea: unpacker and hunk loader |
+| `tools/mkrom.py` | puts the DiagArea and the packed driver together as `gvpscsi.rom` (16 KB) and `gvpscsi-27C256.bin` (the 16 KB twice, for a 27C256) |
+| `tools/pack.py` | the packer for the driver in the ROM (an LZ format of its own) and a model of the ROM's unpacker, which every build is checked against |
 | `tools/gvbench.c` | speed by request size, the CPU left free meanwhile, DOS file tests; `LOG=` appends to a file |
 | `tools/gvstat.c` | the driver's counters: commands, interrupts, bounces, fast path, ROM mount progress |
 | `tools/rdbseg.c` | what the ROM would do with a drive's RDB: partitions, file systems, loaded both ways and compared. Run it under the old ROM before burning |

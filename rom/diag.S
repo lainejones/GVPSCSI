@@ -8,6 +8,12 @@
 | and calls DiagPoint there, so this code is position independent; the
 | driver is an ordinary hunk file, relocated by LoadHunk into memory of its
 | own, and started like a loaded device (its ROMTag's rt_Init).
+|
+| The driver is not part of the DiagArea: it follows it in the ROM, packed
+| (tools/pack.py, put there by tools/mkrom.py): its unpacked length as a
+| long, then the packed bytes. DiagPoint unpacks it straight from the board
+| into a buffer, loads it from there and frees the buffer, so only this
+| code stays in RAM as expansion's copy.
 
         .text
 DiagStart:
@@ -29,7 +35,10 @@ DosName:
         .set    GVD_ROMMOUNT, 34    | struct GVDevice: after struct Device
         .set    cd_Unused, 52       | ConfigDev: four longs for the driver - our progress marks
         .set    _LVOFindResident, -96
+        .set    cd_BoardAddr, 32
+        .set    er_InitDiagVec, 26  | ConfigDev: cd_Rom (16) + 10
         .set    _LVOAllocMem, -198
+        .set    _LVOFreeMem, -210
         .set    _LVOFindName, -276
         .set    _LVOCacheClearU, -636
 
@@ -47,14 +56,38 @@ DiagPoint:
         lea     DeviceList(a6),a0
         jsr     _LVOFindName(a6)
         tst.l   d0
-        bne.s   HaveDev             | made by an earlier board: this one's drives all the same
-        lea     Hunk(pc),a0
+        bne     HaveDev             | made by an earlier board: this one's drives all the same
+        move.l  cd_BoardAddr(a3),a4 | the packed driver: behind this DiagArea in the
+        moveq   #0,d0               | ROM, one ROM byte in every board word
+        move.w  er_InitDiagVec(a3),d0
+        add.l   d0,a4
+        moveq   #0,d0
+        move.w  DiagStart+2(pc),d0  | da_Size
+        add.l   d0,d0
+        add.l   d0,a4
+        movep.l 0(a4),d5            | its unpacked length
+        addq.l  #8,a4
+        move.l  d5,d0
+        moveq   #1,d1               | MEMF_PUBLIC
+        jsr     _LVOAllocMem(a6)
+        move.l  d0,d4               | the buffer for the hunk file
+        beq     DiagFail
+        move.l  d0,a1
+        bsr     Unpack
+        moveq   #0,d2
+        sub.l   d4,a1
+        cmp.l   d5,a1               | as long as the ROM says?
+        bne.s   1f
+        move.l  d4,a0
         move.l  a3,a5               | the ConfigDev for LoadHunk's marks
         move.l  (a0),cd_Unused+4(a3)
         bsr     LoadHunk
-        tst.l   d0
-        beq.s   DiagFail
         move.l  d0,d2               | the seglist (BPTR)
+1:      move.l  d4,a1
+        move.l  d5,d0
+        jsr     _LVOFreeMem(a6)
+        move.l  d2,d0
+        beq     DiagFail
         move.l  d0,cd_Unused+4(a3)
         jsr     _LVOCacheClearU(a6) | code written through the data cache
         moveq   #2,d0
@@ -250,7 +283,65 @@ LoadDone:
         movem.l (sp)+,d2-d7/a2-a5
         rts
 
+| Unpack - a4 = the packed data on the board (a byte every two), a1 = where
+| to. Returns a1 behind the last byte written. The format and a model of
+| this code are in tools/pack.py, which checks every ROM against the model.
+| d7 = the bit queue (a sentinel bit below the bits left), d3 = minus the
+| last offset. Trashes d0/d3/d7/a0/a4.
+Unpack:
+        moveq   #-128,d7            | no bits yet
+        moveq   #-1,d3              | the last offset: 1
+UnLits:
+        bsr.s   UnGamma             | so many literal bytes
+1:      move.b  (a4),(a1)+
+        addq.l  #2,a4
+        subq.l  #1,d0
+        bne.s   1b
+        bsr.s   UnBit               | then the last offset again (0) or a new one
+        bcs.s   UnNew
+        bsr.s   UnGamma
+        bra.s   UnCopy
+UnNew:
+        bsr.s   UnGamma             | the offset's high part, 256 = the end
+        cmp.w   #256,d0
+        beq.s   UnDone
+        subq.l  #1,d0
+        lsl.l   #8,d0
+        move.b  (a4),d0             | its low byte
+        addq.l  #2,a4
+        not.l   d0                  | -(offset): the offset is this + 1
+        move.l  d0,d3
+        bsr.s   UnGamma
+        addq.l  #1,d0
+UnCopy:
+        lea     0(a1,d3.l),a0
+1:      move.b  (a0)+,(a1)+
+        subq.l  #1,d0
+        bne.s   1b
+        bsr.s   UnBit               | then literals (0) or a new offset
+        bcc.s   UnLits
+        bra.s   UnNew
+UnDone:
+        rts
+
+| the next bit, in the carry and in X
+UnBit:
+        add.b   d7,d7
+        bne.s   1f
+        move.b  (a4),d7             | only the sentinel went out: 8 new bits,
+        addq.l  #2,a4               | the sentinel (X) in below them
+        addx.b  d7,d7
+1:      rts
+
+| d0 = 1, then a bit pair at a time: 0 and the next bit of the number, or 1 to stop
+UnGamma:
+        moveq   #1,d0
+1:      bsr.s   UnBit
+        bcs.s   2f
+        bsr.s   UnBit
+        addx.l  d0,d0
+        bra.s   1b
+2:      rts
+
         .balign 4
-Hunk:
-        .incbin "out/gvpscsi.device"
 RomEnd:

@@ -25,10 +25,10 @@ $(OUT)/gvstat: tools/gvstat.c
 	@mkdir -p $(OUT)
 	$(CC) -m68000 -Os -noixemul -Wall -Wno-pointer-sign -s -o $@ $<
 
-# the board ROM: the DiagArea + loader (PC-relative) with the driver inside
-$(OUT)/gvpscsi.rom: rom/diag.S $(OUT)/gvpscsi.device tools/mkrom.py
+# the board ROM: the DiagArea + loader (PC-relative), the packed driver behind it
+$(OUT)/gvpscsi.rom: rom/diag.S $(OUT)/gvpscsi.device tools/mkrom.py tools/pack.py
 	$(CC) -m68000 -nostartfiles -nostdlib -s -o $(OUT)/rom.hunk rom/diag.S
-	python3 tools/mkrom.py $(OUT)/rom.hunk $@
+	python3 tools/mkrom.py $(OUT)/rom.hunk $(OUT)/gvpscsi.device $@
 
 # test aid: the Kickstart's resident modules in init order
 $(OUT)/resmods: tools/resmods.c
