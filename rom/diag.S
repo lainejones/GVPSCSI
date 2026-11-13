@@ -35,8 +35,10 @@ DosName:
 
 | DiagPoint - a0 = board, a2 = this copy in RAM, a3 = ConfigDev, a6 = ExecBase.
 | d0 = 1 when the device is there. An emulated A530 shows two Series II
-| boards with the same ROM: the device is made once, the second call finds
-| it and is done.
+| boards with the same ROM: the device is made once; the second call finds
+| it and offers its own board to the mount, which takes the first board whose
+| chip answers and ignores the rest (a memory-only first board used to leave
+| the real one unmounted).
 DiagPoint:
         movem.l d2-d7/a2-a5,-(sp)
         moveq   #1,d0
@@ -45,7 +47,7 @@ DiagPoint:
         lea     DeviceList(a6),a0
         jsr     _LVOFindName(a6)
         tst.l   d0
-        bne.s   DiagOk
+        bne.s   HaveDev             | made by an earlier board: this one's drives all the same
         lea     Hunk(pc),a0
         move.l  a3,a5               | the ConfigDev for LoadHunk's marks
         move.l  (a0),cd_Unused+4(a3)
@@ -83,6 +85,7 @@ GotTag:
         jsr     (a1)
         tst.l   d0
         beq.s   DiagFail
+HaveDev:
         move.l  d0,a0
         move.l  d0,cd_Unused+8(a3)
         moveq   #4,d0

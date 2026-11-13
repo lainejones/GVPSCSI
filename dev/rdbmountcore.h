@@ -132,6 +132,7 @@ static BPTR rm_loadseg(struct ExecBase *SysBase, const UBYTE *img, ULONG len)
         else if ((s >> 30) == 2) flags |= MEMF_FAST;
         else if ((s >> 30) == 3) { if (p + 4 > len) goto fail; flags |= rm_long(img + p); p += 4; }
         s &= 0x3fffffff;
+        if (s > RM_MAXFS / 4) goto fail;                 /* s * 4 + 8 must not wrap */
         if (!(seg[i] = AllocMem(s * 4 + 8, flags | MEMF_CLEAR))) goto fail;
         seg[i][0] = s * 4 + 8;
     }
@@ -154,7 +155,7 @@ static BPTR rm_loadseg(struct ExecBase *SysBase, const UBYTE *img, ULONG len)
                 c = rm_long(img + p); p += 4;
                 if (!c) break;
                 hk = rm_long(img + p); p += 4;
-                if (hk >= n || p + c * 4 > len) goto fail;
+                if (hk >= n || c > (len - p) / 4) goto fail;
                 while (c--) {
                     ULONG off = rm_long(img + p);
                     UBYTE *at = (UBYTE *)(seg[h] + 2) + off;
@@ -398,6 +399,7 @@ static LONG rm_mount_unit(struct ExecBase *SysBase, struct DosLibrary *DOSBase,
                 packet[3] = 0;
                 for (j = 0; j <= tabsize; j++)
                     packet[4 + j] = rm_long(buf + 128 + j * 4);
+                packet[4] = tabsize;                    /* MakeDosNode copies this many: ours, not the disk's */
                 /* DosEnvec [14] = de_Mask: below $00FFFFFE (24-bit DMA) it cannot be a real
                  * memory mask - some partitioning tools wrote MaxTransfer and Mask
                  * the wrong way round (seen on a DataFlyer drive: MaxTransfer
@@ -428,6 +430,9 @@ static LONG rm_mount_unit(struct ExecBase *SysBase, struct DosLibrary *DOSBase,
                 if (node) {
                     /* DosEnvec: [15] = de_BootPri, [16] = de_DosType */
                     LONG bootpri = (tabsize >= 15) ? (LONG)packet[4 + 15] : 0;
+                    /* the partition's "bootable" flag is not asked: drives
+                     * partitioned for GVP's 4.15 ROM boot with it clear (the
+                     * A500's own boot partition: flags 0, BootPri 0) */
                     if (AddBootNode(bootpri, ADNF_STARTPROC, node, NULL)) {
                         RM_PRINTF("  %s: mounted (unit %ld)\n", (char *)namebuf, (long)unit);
                         mounted++;

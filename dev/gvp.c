@@ -200,6 +200,7 @@ static ULONG fast_t0, fast_len;
 static UBYTE fast_out;
 static struct SCSICmd *fast_sc;     /* an HD_SCSICMD on the fast path (direct SCSI reads/writes) */
 static volatile UBYTE chip_busy;    /* the task is in a command */
+static volatile UBYTE task_busy;    /* the task is in a request (its sense data may still be on the target) */
 static volatile UBYTE need_reset;   /* the fast path left the chip in doubt: reset before the next command */
 #define FAST_SECS 10
 
@@ -336,7 +337,7 @@ static void fast_finish(UBYTE csr)
     int st = -1;
     if (csr == CSR_DONE) st = wd_r(WD_TARGET_LUN);
     fast_io = NULL;
-    if (st != 0) { fast_fallback(io); return; }
+    if (st != 0 || got > fast_len) { fast_fallback(io); return; }
     dma_stop();
     if (!fast_out && caches) CacheClearU();
     if (fast_sc) {                          /* as scsicmd() reports a clean command */
@@ -485,6 +486,16 @@ static void watchdog(void)
     SendIO((struct IORequest *)tmo);
 }
 
+/* the task sleeps until the chip's interrupt or the watchdog's second:
+ * every wait of the task's goes through here, so the watchdog runs whatever
+ * the task is waiting for (waiting on the interrupt alone, a fast-path
+ * request that lost its interrupt was never timed out once a second
+ * request was queued) */
+static void task_wait(void)
+{
+    if (Wait(intmask | tmomask) & tmomask) watchdog();
+}
+
 /* the next interrupt from the chip, or CSR_NONE after secs (to secs + 1) */
 static UBYTE wait_int(ULONG secs)
 {
@@ -508,7 +519,7 @@ static UBYTE wait_int(ULONG secs)
         Enable();
         if (wd_secs - t0 > secs) { stats.timeouts++; return CSR_NONE; }
         stats.waits++;
-        if (Wait(intmask | tmomask) & tmomask) watchdog();
+        task_wait();
     }
 }
 
@@ -554,15 +565,17 @@ static void set_tc(ULONG n)
     SCMD = (UBYTE)n;
 }
 
-/* the chip for the task: wait for the fast path's request to finish (its
- * ISR signals us), then reset if the fast path left the chip in doubt */
+/* the chip for one command: wait for the fast path's request to finish (its
+ * ISR signals us) and for another caller's command (without a task, two
+ * openers can be here at once), then reset if the fast path left the chip
+ * in doubt */
 static void chip_take(void)
 {
     for (;;) {
         Disable();
-        if (!fast_io) { chip_busy = 1; Enable(); break; }
+        if (!fast_io && !chip_busy) { chip_busy = 1; Enable(); break; }
         Enable();
-        if (task) Wait(intmask); else spin(100);
+        if (task) task_wait(); else spin(100);
     }
     if (need_reset) { need_reset = 0; wd_reset(); }
 }
@@ -573,7 +586,7 @@ static int run_cmd(int id, int lun, const UBYTE *cdb, int cdblen,
                    UBYTE *data, ULONG len, int out, ULONG *actual)
 {
     UBYTE *dma = data, csr;
-    int st = GV_PHASE, own = 0, i, have = 0, dma_on = 0;
+    int st = GV_PHASE, own = 0, i, have = 0, dma_on = 0, resumes = 0;
     ULONG drained = 0, got = 0, plen;
 
     *actual = 0;
@@ -582,7 +595,7 @@ static int run_cmd(int id, int lun, const UBYTE *cdb, int cdblen,
         stats.bounced++;
         if (len <= BOUNCE_SIZE) dma = bounce;
         else if ((dma = AllocMem(len, MEMF_24BITDMA | MEMF_PUBLIC))) own = 1;
-        else return GV_NOMEM;
+        else { chip_busy = 0; return GV_NOMEM; }
         if (out) bcopy_any(data, dma, len);
     }
     DBG({ dbg_s("scsi "); dbg_x(id, 1); dbg_c(' '); for (i = 0; i < cdblen; i++) dbg_x(cdb[i], 2);
@@ -604,16 +617,23 @@ static int run_cmd(int id, int lun, const UBYTE *cdb, int cdblen,
     Enable();
     csr = sat(0x00) ? wait_int(budget(cdb[0])) : CSR_NONE;
     for (;;) {
-        if (!have && csr != CSR_NONE) { got = len - wd_tc(); have = 1; }
+        if (!have && csr != CSR_NONE) {
+            got = len - wd_tc();
+            if (got > len) got = 0;                     /* a count the chip can't have: nothing is copied */
+            have = 1;
+        }
         if (csr == CSR_DONE) { st = wd_r(WD_TARGET_LUN); break; }
         if (csr == CSR_TIMEOUT) { st = GV_NOTARGET; break; }
-        if (csr == CSR_UNEXP_STAT || csr == CSR_SRV_STAT) {
+        if ((csr == CSR_UNEXP_STAT || csr == CSR_SRV_STAT) && ++resumes < 8) {
             csr = sat(0x46) ? wait_int(budget(cdb[0])) : CSR_NONE;
             continue;
         }
-        if ((csr == CSR_UNEXP_DIN || csr == CSR_SRV_DIN) && !out && drained < 65536) {
+        if ((csr == CSR_UNEXP_DIN || csr == CSR_SRV_DIN) && drained < 65536) {
             /* more than the buffer holds (an allocation length longer than
-             * scsi_Length): the rest goes to the bounce buffer and is dropped */
+             * scsi_Length): the rest goes to the bounce buffer and is dropped.
+             * Data in for a caller that said write is dropped the same way,
+             * so the target gets off the bus (the chip has no bus reset);
+             * that command then fails (GV_PHASE, below) */
             ULONG n = 512;
             dma_stop();
             wd_w(WD_CONTROL, CTL_DMA | CTL_EDI);
@@ -631,6 +651,7 @@ static int run_cmd(int id, int lun, const UBYTE *cdb, int cdblen,
         break;
     }
     if (dma_on) dma_stop();
+    if (out && drained && st >= 0) st = GV_PHASE;
     if (len) {
         /* the caches: a 68040/060's copyback cache needs the full calls; a
          * 68020/030's is write-through, so after a read one CacheClearU()
@@ -1127,6 +1148,7 @@ static void task_main(void)
         ULONG got = Wait((1UL << sig) | tmask | tmomask);
         if (got & tmomask) watchdog();
         if (tr && (got & tmask) && GetMsg(tport)) {
+            task_busy = 1;
             poll_units();
             tr->tr_node.io_Command = TR_ADDREQUEST;
             tr->tr_time.tv_secs = POLL_SECS;
@@ -1134,6 +1156,10 @@ static void task_main(void)
             SendIO((struct IORequest *)tr);
         }
         while ((io = (struct IOStdReq *)GetMsg(port))) {
+            /* no fast-path request from here to the end of this one: between
+             * a CHECK CONDITION and its REQUEST SENSE the chip is free, and a
+             * read slipped in there by another task cleared the sense data */
+            task_busy = 1;
             if (io->io_Command == 0xffff) {     /* our own "stop" */
                 if (tr) {
                     AbortIO((struct IORequest *)tr);
@@ -1152,15 +1178,17 @@ static void task_main(void)
                 cmdport = NULL;
                 task = NULL;
                 task_ok = 0;
+                task_busy = 0;
                 FreeMem(port, sizeof(struct MsgPort));
                 ReplyMsg(&io->io_Message);
                 RemTask(NULL);
             }
             /* a request queued here completes after the fast path's one in
              * flight (it was started earlier; its ISR signals us) */
-            while (fast_io) Wait(intmask);
+            while (fast_io) task_wait();
             perform(io);
         }
+        task_busy = 0;
     }
 }
 
@@ -1267,6 +1295,7 @@ static BPTR do_expunge(struct Device *dev)
     int i;
     if (dev->dd_Library.lib_OpenCnt) { dev->dd_Library.lib_Flags |= LIBF_DELEXP; return 0; }
     stop_task();
+    if (cmdport) { dev->dd_Library.lib_Flags |= LIBF_DELEXP; return 0; }   /* the task could not be told (no memory): it and its interrupt server live on */
     for (i = 0; i < MAX_UNITS; i++)
         if (units[i]) { FreeMem(units[i], sizeof(struct GVUnit)); units[i] = NULL; }
     seg = seglist;
@@ -1347,7 +1376,7 @@ go:
      * order they were given (a flush or an update stays behind the
      * reads and writes before it) */
     Disable();
-    if (fast_io || chip_busy || need_reset || cmdport->mp_MsgList.lh_Head->ln_Succ ||
+    if (fast_io || chip_busy || task_busy || need_reset || cmdport->mp_MsgList.lh_Head->ln_Succ ||
         (SASR & (ASR_BSY | ASR_CIP))) { Enable(); return 0; }
     fast_io = io;
     fast_sc = sc;
@@ -1431,6 +1460,9 @@ static void gv_rommount(struct ConfigDev *cd)
 {
     struct ExpansionBase *ExpansionBase;
     int id;
+    /* called for every Series II board with this ROM (rom/diag.S): the first
+     * one whose chip answers is mounted, the rest find that done */
+    if (board_ready) return;
     romboot = 1;
     stats.romstep = 1;
     if (!bounce) bounce = AllocMem(BOUNCE_ALLOC, MEMF_24BITDMA | MEMF_PUBLIC);
