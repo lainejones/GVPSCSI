@@ -37,7 +37,7 @@ int main(void)
             printf("gvstat: this gvpscsi.device has no counters (or older ones)\n");
         else
             printf("commands %lu  INT2 calls %lu (ours %lu)  busy polls %lu  waits %lu  bounced %lu  timeouts %lu\n"
-                   "ROM mount: step %lu (0 none, 1 entered, 2 buffer, 3 board, 4 expansion, 5 done), %lu partition(s);"
+                   "ROM mount: step %lu (0 none, 1 entered, 2 buffer, 3 board, 4 expansion, 5 done, 9 left button: skipped), %lu partition(s);"
                    " boot node $%08lx as AddBootNode left it: type $%lx name $%08lx; at the first open after: type $%lx name $%08lx\n",
                    (unsigned long)st.cmds, (unsigned long)st.isr_calls, (unsigned long)st.isr_ours,
                    (unsigned long)st.bsy_spins, (unsigned long)st.waits, (unsigned long)st.bounced,

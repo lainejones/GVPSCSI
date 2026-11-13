@@ -682,13 +682,21 @@ static int request_sense(struct GVUnit *un, UBYTE *buf, int len, ULONG *got)
     return unit_cmd(un, cdb, 6, buf, len, 0, got);
 }
 
-/* INQUIRY + READ CAPACITY (a drive still spinning up gets a few tries).
+/* about a second: the watchdog's next tick with the task, a count without
+ * (the ROM's mount, as wait_int) */
+static void pause1(void)
+{
+    if (task) { ULONG t = wd_secs; while (wd_secs == t) task_wait(); }
+    else spin(700000);
+}
+
+/* INQUIRY + READ CAPACITY (a drive still spinning up is started and waited for).
  * 1 = there, 0 = no such LUN, -1 = no target answers at that id */
 static int unit_probe(struct GVUnit *un)
 {
     UBYTE cdb[10], cap[8], *inq = sense_buf;
     ULONG got;
-    int i, st;
+    int i, st, waits = 0;
 
     memset(cdb, 0, sizeof(cdb));
     cdb[0] = 0x12; cdb[4] = 32;
@@ -708,7 +716,7 @@ static int unit_probe(struct GVUnit *un)
         if (st == 0 && got >= 3) { if (hdr[2] & 0x80) un->wp = 1; break; }
         if (st == 2) request_sense(un, sense_buf, 18, &got);
     }
-    for (i = 0; i < 3; i++) {
+    for (i = 0; i < 3 + waits; i++) {
         memset(cdb, 0, sizeof(cdb));
         cdb[0] = 0x25;
         st = unit_cmd(un, cdb, 10, cap, 8, 0, &got);
@@ -718,7 +726,21 @@ static int unit_probe(struct GVUnit *un)
             if (!un->bsize) un->bsize = 512;
             return 1;
         }
-        if (st == 2) request_sense(un, sense_buf, 18, &got);     /* clears a unit attention */
+        if (st != 2) continue;
+        /* the sense data clears a unit attention. NOT READY with "logical
+         * unit not ready" ($04) is a drive still spinning up, or one that
+         * waits to be told: a START UNIT (immediate, so a drive that never
+         * gets there can't hold us), then a look every second, about 10 s
+         * in all. No medium ($3A) is not waited for. */
+        if (request_sense(un, sense_buf, 18, &got) == 0 && got >= 13 &&
+            (sense_buf[2] & 15) == 2 && sense_buf[12] == 0x04 && waits < 11) {
+            if (!waits++) {
+                memset(cdb, 0, sizeof(cdb));
+                cdb[0] = 0x1b; cdb[1] = 1; cdb[4] = 1;
+                unit_cmd(un, cdb, 6, NULL, 0, 0, &got);
+            } else
+                pause1();
+        }
     }
     /* there, but no medium / not ready: the size stays unknown until a READ
      * CAPACITY works (rw asks again on every request) */
@@ -1452,6 +1474,8 @@ LONG gv_abortio(REG(a1, struct IOStdReq *io), REG(a6, struct Device *dev))
  * put in FileSystem.resource, which we create if we are first. */
 #define RM_PRINTF(...)
 #define RM_FS_LOADED() stats.romfs++
+static ULONG rom_rdbflags;          /* rdb_Flags of the drive the ROM's mount is at */
+#define RM_RDB_FLAGS(f) (rom_rdbflags = (f))
 #include "rdbmountcore.h"
 
 struct GVDevice { struct Device dd; void (*rommount)(struct ConfigDev *cd); };
@@ -1463,6 +1487,10 @@ static void gv_rommount(struct ConfigDev *cd)
     /* called for every Series II board with this ROM (rom/diag.S): the first
      * one whose chip answers is mounted, the rest find that done */
     if (board_ready) return;
+    /* the left mouse button held at power-on (CIA-A PRA bit 6, low): not
+     * this time. Nothing is mounted and the board is left alone; the device
+     * is there, so the drives can still be mounted by hand afterwards */
+    if (!(*(volatile UBYTE *)0xBFE001UL & 0x40)) { stats.romstep = 9; return; }
     romboot = 1;
     stats.romstep = 1;
     if (!bounce) bounce = AllocMem(BOUNCE_ALLOC, MEMF_24BITDMA | MEMF_PUBLIC);
@@ -1472,8 +1500,13 @@ static void gv_rommount(struct ConfigDev *cd)
         (ExpansionBase = (struct ExpansionBase *)OpenLibrary((STRPTR)"expansion.library", 36))) {
         stats.romstep = 4;
         for (id = 0; id <= 6; id++) {
-            LONG r = rm_mount_unit(SysBase, NULL, ExpansionBase, gv_devname, id, FALSE, NULL);
+            LONG r;
+            rom_rdbflags = 0;
+            r = rm_mount_unit(SysBase, NULL, ExpansionBase, gv_devname, id, FALSE, NULL);
             if (r > 0) stats.rommounted += r;
+            /* "last disk" in its RDB (RDBFF_LAST, RDBFF_LASTTID): the ids
+             * after it are not asked, 250 ms of selection time-out each */
+            if (rom_rdbflags & 5) break;
         }
         stats.romstep = 5;
         /* 3.2's AddBootNode leaves the node with ln_Type 0, ADNF_STARTPROC

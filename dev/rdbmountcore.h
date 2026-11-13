@@ -9,11 +9,15 @@
  * boot ROM does for boot drives. A DOS\x partition with neither gets the
  * ROM FFS; any other type with neither is not mounted.
  * Include after defining RM_PRINTF (may be empty for ROM use) and,
- * optionally, RM_FS_LOADED() (called when an RDB file system was loaded).
+ * optionally, RM_FS_LOADED() (called when an RDB file system was loaded)
+ * and RM_RDB_FLAGS(f) (called with rdb_Flags when a unit's RDSK is found).
  * Caller supplies SysBase/DOSBase/ExpansionBase. Pure stack/heap state.
  */
 #ifndef RM_FS_LOADED
 #define RM_FS_LOADED()
+#endif
+#ifndef RM_RDB_FLAGS
+#define RM_RDB_FLAGS(f)
 #endif
 #include <exec/memory.h>
 #include <exec/io.h>
@@ -350,6 +354,7 @@ static LONG rm_mount_unit(struct ExecBase *SysBase, struct DosLibrary *DOSBase,
             if (rm_long(buf) == RDSK_ID) {
                 blocksize = rm_long(buf + 16);
                 if (blocksize < 256 || blocksize > bufsize) blocksize = bufsize;
+                RM_RDB_FLAGS(rm_long(buf + 20));
                 partlist = rm_long(buf + 28);
                 fshdlist = rm_long(buf + 32);   /* rdb_FileSysHeaderList */
                 found = 0;

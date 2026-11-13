@@ -30,7 +30,10 @@ the A500's A530.
 - **The board ROM**: a DiagArea that loads the driver at boot, mounts the
   drive's partitions from its RDB and boots from them. File systems kept in
   the RDB (PFS3, for example) are loaded by the ROM's own hunk loader, so a
-  PFS3 boot partition works without a file system in Kickstart.
+  PFS3 boot partition works without a file system in Kickstart. A drive
+  that is still spinning up is started and waited for (about 10 s). An RDB
+  with "last disk" set ends the scan, so empty ids after it cost no time.
+  Holding the left mouse button at power-on skips the mount for that boot.
 
 Unit number = SCSI ID + 10 x LUN (ID 0-6, LUN 0-7).
 
