@@ -1476,14 +1476,70 @@ LONG gv_abortio(REG(a1, struct IOStdReq *io), REG(a6, struct Device *dev))
 #define RM_FS_LOADED() stats.romfs++
 static ULONG rom_rdbflags;          /* rdb_Flags of the drive the ROM's mount is at */
 #define RM_RDB_FLAGS(f) (rom_rdbflags = (f))
+#define CD_DOSTYPE 0x43443031UL     /* 'CD01': CDFileSystem's entry in FileSystem.resource */
+#define RM_ALSO_FS CD_DOSTYPE
 #include "rdbmountcore.h"
 
 struct GVDevice { struct Device dd; void (*rommount)(struct ConfigDev *cd); };
 
+static int starts(const UBYTE *p, const char *s)
+{
+    while (*s) if (*p++ != (UBYTE)*s++) return 0;
+    return 1;
+}
+
+/* The ROM's mount, a CD-ROM drive: a boot node (CD0, CD1, ...) when the
+ * disc in it is a bootable Amiga one - the System ID of its ISO 9660
+ * primary volume descriptor is "CDTV" or "AMIGA BOOT", as on CDTV, CD32 and
+ * AmigaOS 3.2 discs - and a CD file system is there: one Kickstart has, or
+ * the CDFileSystem an RDB of a drive on this board carries for 'CD01'. Any
+ * other disc is left to the system's own CD0. The node is as OS 3.2's
+ * DOSDrivers/CD0, with boot priority -1: a hard disk partition (0 as a
+ * rule) boots first, the CD when there is none, or when it is picked in
+ * Kickstart's boot menu. */
+static void rom_cd(struct ExpansionBase *ExpansionBase, struct GVUnit *un, int n)
+{
+    struct FileSysEntry *fse = rm_fs_find(SysBase, CD_DOSTYPE);
+    struct DeviceNode *dn;
+    UBYTE cdb[10], *s = bounce;
+    char name[4];
+    ULONG got, lba, pkt[4 + 17];
+
+    if (!fse || un->bsize != 2048) return;              /* no file system; no disc */
+    for (lba = 16; ; lba++) {                           /* the volume descriptors: the primary one */
+        memset(cdb, 0, sizeof(cdb));
+        cdb[0] = 0x28; cdb[5] = (UBYTE)lba; cdb[8] = 1;
+        if (lba == 32 || unit_cmd(un, cdb, 10, s, 2048, 0, &got) != 0 || got != 2048 ||
+            !starts(s + 1, "CD001") || s[0] == 255)
+            return;
+        if (s[0] == 1) break;
+    }
+    if (!starts(s + 8, "CDTV") && !starts(s + 8, "AMIGA BOOT")) return;
+    name[0] = 'C'; name[1] = 'D'; name[2] = (char)('0' + n); name[3] = 0;
+    memset(pkt, 0, sizeof(pkt));
+    pkt[0] = (ULONG)name;
+    pkt[1] = (ULONG)gv_devname;
+    pkt[2] = un->id + 10 * un->lun;
+    pkt[4 + DE_TABLESIZE] = DE_DOSTYPE;
+    pkt[4 + DE_SIZEBLOCK] = 2048 / 4;
+    pkt[4 + DE_NUMHEADS] = 1;
+    pkt[4 + DE_SECSPERBLK] = 1;
+    pkt[4 + DE_BLKSPERTRACK] = 1;
+    pkt[4 + DE_NUMBUFFERS] = 5;
+    pkt[4 + DE_MAXTRANSFER] = 0x100000;
+    pkt[4 + DE_MASK] = 0x7ffffffe;
+    pkt[4 + DE_BOOTPRI] = (ULONG)-1;
+    pkt[4 + DE_DOSTYPE] = CD_DOSTYPE;
+    if (!(dn = (struct DeviceNode *)MakeDosNode(pkt))) return;
+    dn->dn_StackSize = 2000;
+    rm_fs_patch(dn, fse);
+    if (AddBootNode(-1, ADNF_STARTPROC, dn, NULL)) stats.rommounted++;
+}
+
 static void gv_rommount(struct ConfigDev *cd)
 {
     struct ExpansionBase *ExpansionBase;
-    int id;
+    int id, last = 0, cds = 0, ncd = 0;
     /* called for every Series II board with this ROM (rom/diag.S): the first
      * one whose chip answers is mounted, the rest find that done */
     if (board_ready) return;
@@ -1500,14 +1556,28 @@ static void gv_rommount(struct ConfigDev *cd)
         (ExpansionBase = (struct ExpansionBase *)OpenLibrary((STRPTR)"expansion.library", 36))) {
         stats.romstep = 4;
         for (id = 0; id <= 6; id++) {
+            struct IOStdReq p;
+            struct GVUnit *un;
             LONG r;
+            /* "last disk" in an RDB (RDBFF_LAST, RDBFF_LASTTID): the ids
+             * after it are not asked, 250 ms of selection time-out each -
+             * unless there is a CD file system: then they are, for CD-ROM
+             * drives only */
+            if (last && !rm_fs_find(SysBase, CD_DOSTYPE)) break;
+            memset(&p, 0, sizeof(p));
+            p.io_Offset = id;
+            probe(&p);                                  /* the unit stays, for the opens to come */
+            if (!(un = p.io_Data)) continue;
+            if (un->devtype == 5) { cds |= 1 << id; continue; }
+            if (last) continue;
             rom_rdbflags = 0;
             r = rm_mount_unit(SysBase, NULL, ExpansionBase, gv_devname, id, FALSE, NULL);
             if (r > 0) stats.rommounted += r;
-            /* "last disk" in its RDB (RDBFF_LAST, RDBFF_LASTTID): the ids
-             * after it are not asked, 250 ms of selection time-out each */
-            if (rom_rdbflags & 5) break;
+            if (rom_rdbflags & 5) last = 1;
         }
+        /* the CD-ROM drives, once every RDB's file systems are loaded */
+        for (id = 0; id <= 6; id++)
+            if (cds & (1 << id)) rom_cd(ExpansionBase, units[id], ncd++);
         stats.romstep = 5;
         /* 3.2's AddBootNode leaves the node with ln_Type 0, ADNF_STARTPROC
          * in bn_Flags and the partition's name in ln_Name, and strap passes

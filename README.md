@@ -60,6 +60,32 @@ A fixed disk that answers a transfer with UNIT ATTENTION gets the transfer
 once more before an error is reported; under 4.15 that error reaches the
 file system (PFS3's read error 172 on the A500).
 
+## Booting from a CD
+
+The ROM puts a CD-ROM drive on the boot list as `CD0` (`CD1`, ...) when
+
+- the disc in it is a bootable Amiga CD: the System ID of its ISO 9660
+  volume descriptor is `CDTV` or `AMIGA BOOT`, as on CDTV, CD32 and
+  AmigaOS 3.2 discs, and
+- a CD file system is there. The ROM has none of its own: it takes the one
+  Kickstart has for DosType `CD01` (0x43443031), or the one in the RDB of a
+  hard disk on the board. Add `L:CDFileSystem` from OS 3.2 to that disk's
+  RDB with HDToolBox ("Add/Update file systems", DosType 0x43443031) or
+  with `tools/rdbfs.py IMAGE.hdf CDFileSystem 0x43443031`. No partition
+  needs to use it.
+
+`CD0` gets boot priority -1, just below a hard disk partition's usual 0: with
+a bootable partition the machine boots from the hard disk as before, and
+the CD boots when there is none (a blank disk: the install case) or when it
+is picked in Kickstart's boot menu (both mouse buttons at power-on). Other
+discs, and drives without a disc, get no `CD0` from the ROM and are left to
+`DEVS:DOSDrivers/CD0`. With a CD file system present, CD-ROM drives are
+looked for at the ids after a "last disk" too.
+
+Tested in WinUAE (configs `GVP cdmount`, `GVP cdboot`) with CDFileSystem
+47.26 and an image from `tools/mkiso.py`; not yet with a real drive or the
+OS 3.2 CD.
+
 ## Files
 
 | | |
@@ -74,6 +100,7 @@ file system (PFS3's read error 172 on the A500).
 | `tools/rdbseg.c` | what the ROM would do with a drive's RDB: partitions, file systems, loaded both ways and compared. Run it under the old ROM before burning |
 | `tools/bootnodes.c`, `resmods.c`, `segtest.c`, `gvrom.c` | test aids for the ROM build |
 | `tools/rdbfs.py` | puts a file system into an HDF's RDB, as HDToolBox does (host side) |
+| `tools/mkiso.py` | a small bootable Amiga CD image for testing the CD boot (host side) |
 | `docs/benchmarks.md` | WinUAE and real-A500 numbers |
 
 ## Building

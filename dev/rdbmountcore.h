@@ -10,7 +10,9 @@
  * ROM FFS; any other type with neither is not mounted.
  * Include after defining RM_PRINTF (may be empty for ROM use) and,
  * optionally, RM_FS_LOADED() (called when an RDB file system was loaded)
- * and RM_RDB_FLAGS(f) (called with rdb_Flags when a unit's RDSK is found).
+ * RM_RDB_FLAGS(f) (called with rdb_Flags when a unit's RDSK is found) and
+ * RM_ALSO_FS (a DosType whose file system is loaded from an RDB that has
+ * it, partition or not).
  * Caller supplies SysBase/DOSBase/ExpansionBase. Pure stack/heap state.
  */
 #ifndef RM_FS_LOADED
@@ -448,6 +450,12 @@ static LONG rm_mount_unit(struct ExecBase *SysBase, struct DosLibrary *DOSBase,
                 FreeMem(packet, (tabsize + 1 + 4) * 4);
             }
         }
+#ifdef RM_ALSO_FS
+        /* a file system the RDB carries for something that is no partition
+         * of this drive (a CD file system, for the ROM's CD boot) */
+        if (found >= 0)
+            rm_fs_rdb(SysBase, devname, io, buf, blocksize, fshdlist, RM_ALSO_FS, rm_fs_find(SysBase, RM_ALSO_FS));
+#endif
         FreeMem(buf, bufsize);
     }
     CloseDevice((struct IORequest *)io);
