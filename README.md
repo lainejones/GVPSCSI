@@ -70,8 +70,13 @@ discs.
 Nothing else is needed: the ROM has a small CD file system of its own
 (`dev/cdfs.h`). It reads plain ISO 9660 - names as they are on the disc,
 without case, directories, files, dates - which is enough to boot a CD
-and copy from it. It has no Rock Ridge, no Joliet and no audio, and it
-does not notice a changed disc: it reads the one that was in at boot.
+and copy from it. It has no Rock Ridge, no Joliet and no audio.
+
+Discs can be changed (a real drive, or a BlueSCSI told to switch images):
+the drive is asked every two seconds, the new disc is mounted and
+Workbench shows it. A disc that still has locks or open files stays on the
+list as a volume that is not mounted, and they work again when the same
+disc is back in.
 
 A full CD file system is used instead when there is one: the one Kickstart
 has for DosType `CD01` (0x43443031), or the one in the RDB of a hard disk
@@ -90,9 +95,9 @@ after a "last disk".
 
 Tested in WinUAE: with CDFileSystem 47.26 from an RDB (configs `GVP
 cdmount`, `GVP cdboot`) and with the built-in file system (`GVP cdfs`: a
-real 280 MB disc listed, files copied and compared; `GVP cdfsboot`: boots
-an image from `tools/mkiso.py`). Not yet with a real drive or the OS 3.2
-CD.
+real 280 MB disc listed, files copied and compared, discs swapped with
+WinUAE's `uae-configuration cdimage0 ...`; `GVP cdfsboot`: boots an image
+from `tools/mkiso.py`). Not yet with a real drive or the OS 3.2 CD.
 
 ## Files
 

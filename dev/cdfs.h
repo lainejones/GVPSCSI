@@ -5,9 +5,13 @@
  *
  * Enough to boot from a CD and to read it: plain ISO 9660 names (the ";1"
  * and a trailing "." dropped, compared without case), directories, files
- * and their dates. No Rock Ridge, no Joliet, no audio, nothing written, and
- * the disc is the one that was in the drive at boot: a changed disc is not
- * noticed.
+ * and their dates. No Rock Ridge, no Joliet, no audio, nothing written.
+ *
+ * Discs can be changed: every two seconds the drive is asked (TD_CHANGESTATE,
+ * TD_CHANGENUM). A disc taken out leaves the DOS list, or stays there as a
+ * volume that is not mounted while it has locks or open files; those get
+ * ERROR_DEVICE_NOT_MOUNTED until the same disc (name and date) is back in.
+ * Workbench is told with an input event.
  *
  * It is a DOS handler process (cdfs_main, started by DOS through a seglist
  * that jumps here) and reads through gvpscsi.device like any file system:
@@ -16,9 +20,12 @@
  */
 #include <dos/dos.h>
 #include <dos/filehandler.h>
+#include <devices/input.h>
+#include <devices/inputevent.h>
 
 #define CD_SHIFT 11                 /* 2048-byte sectors */
 #define CD_SEC   2048UL
+#define CD_LIST  (LDF_VOLUMES | LDF_WRITE)
 
 /* a file or directory: its extent, its directory's, and where in that
  * directory its record is */
@@ -31,16 +38,21 @@ struct CObj {
 };
 
 struct CLock { struct FileLock fl; struct CObj o; };
-struct CFile { struct CObj o; ULONG pos; };
+struct CFile { struct CObj o; ULONG pos; BPTR vol; };
 
 struct CD {
-    struct MsgPort *port;           /* the handler's: packets */
+    struct MsgPort *port;           /* the handler's: packets, and the timer's replies */
+    struct MsgPort *ioport;
+    struct DosLibrary *dos;
     struct IOStdReq io;
+    struct timerequest tr;          /* a look at the drive every two seconds */
     UBYTE *buf;                     /* one sector */
     ULONG bufsec;                   /* which, or ~0 */
     struct DosList *vol;            /* NULL: no disc we can read */
+    struct DosList *old;            /* the disc before, while it has locks or files */
     struct CObj root;
-    ULONG blocks, used;             /* the disc's size; locks and open files */
+    ULONG blocks, used, oldused;    /* the disc's size; locks and open files, on vol and on old */
+    ULONG changes, tried;           /* TD_CHANGENUM at the mount, and at the last try to */
     ULONG recpos;                   /* cd_rec: where the record it returned is */
 };
 
@@ -213,7 +225,7 @@ static BPTR cd_lock(struct CD *c, const struct CObj *o, LONG mode)
 static struct CFile *cd_open(struct CD *c, const struct CObj *o)
 {
     struct CFile *f = AllocMem(sizeof(*f), MEMF_PUBLIC | MEMF_CLEAR);
-    if (f) { f->o = *o; c->used++; }
+    if (f) { f->o = *o; f->vol = MKBADDR(c->vol); c->used++; }
     return f;
 }
 
@@ -239,33 +251,144 @@ static LONG cd_readf(struct CD *c, struct CFile *f, UBYTE *buf, LONG len)
 }
 
 /* the disc: its primary volume descriptor, the root directory, a volume
- * on the DOS list */
+ * on the DOS list - the one it had, if it is the disc before come back
+ * (its locks are good again). The caller holds the DOS list. */
 static void cd_mount(struct CD *c)
 {
-    struct DosLibrary *DOSBase = (struct DosLibrary *)OpenLibrary((STRPTR)"dos.library", 36);
+    struct DosLibrary *DOSBase = c->dos;
+    struct DosList *v = c->old;
+    struct DateStamp ds;
     UBYTE *s, *r;
     char nm[34];
     ULONG sec;
-    int n;
-    if (!DOSBase) return;
+    int n, i;
     for (sec = 16; ; sec++) {
         if (sec == 32 || !(s = cd_sec(c, sec)) || !starts(s + 1, "CD001") || s[0] == 255) return;
         if (s[0] == 1) break;
     }
     r = s + 156;                                        /* the root directory's record */
+    memset(&c->root, 0, sizeof(c->root));
     c->root.lba = c->root.plba = cd_ext(r);
     c->root.size = c->root.psize = le32(r + 10);
     c->root.dir = 1;
     c->blocks = le32(s + 80);
+    memset(&ds, 0, sizeof(ds));
+    cd_date(r + 18, &ds);
     for (n = 32; n && (s[39 + n] == ' ' || !s[39 + n]); n--) ;
     memcpy(nm, s + 40, n);
     if (!n) { nm[0] = 'C'; nm[1] = 'D'; n = 2; }
     nm[n] = 0;
-    if (!(c->vol = MakeDosEntry((STRPTR)nm, DLT_VOLUME))) return;
-    c->vol->dol_Task = c->port;
-    c->vol->dol_misc.dol_volume.dol_DiskType = ID_DOS_DISK;
-    cd_date(r + 18, &c->vol->dol_misc.dol_volume.dol_VolumeDate);
-    AddDosEntry(c->vol);
+    if (v) {
+        const UBYTE *on = (const UBYTE *)BADDR(v->dol_Name);
+        const struct DateStamp *od = &v->dol_misc.dol_volume.dol_VolumeDate;
+        for (i = 0; i < n && on[1 + i] == (UBYTE)nm[i]; i++) ;
+        if (on[0] != n || i != n || od->ds_Days != ds.ds_Days || od->ds_Minute != ds.ds_Minute ||
+            od->ds_Tick != ds.ds_Tick)
+            v = NULL;
+    }
+    if (v) {
+        c->old = NULL;
+        c->used = c->oldused;
+        c->oldused = 0;
+    } else {
+        if (!(v = MakeDosEntry((STRPTR)nm, DLT_VOLUME))) return;
+        v->dol_misc.dol_volume.dol_DiskType = ID_DOS_DISK;
+        v->dol_misc.dol_volume.dol_VolumeDate = ds;
+        AddDosEntry(v);
+    }
+    v->dol_Task = c->port;
+    c->vol = v;
+}
+
+/* Workbench and the others: a disc went or came */
+static void cd_event(struct CD *c, UBYTE class)
+{
+    struct IOStdReq ir;
+    struct InputEvent ie;
+    memset(&ir, 0, sizeof(ir));
+    memset(&ie, 0, sizeof(ie));
+    ir.io_Message.mn_ReplyPort = c->ioport;
+    ir.io_Message.mn_Length = sizeof(ir);
+    if (OpenDevice((STRPTR)"input.device", 0, (struct IORequest *)&ir, 0)) return;
+    ie.ie_Class = class;
+    ir.io_Command = IND_WRITEEVENT;
+    ir.io_Data = &ie;
+    ir.io_Length = sizeof(ie);
+    DoIO((struct IORequest *)&ir);
+    CloseDevice((struct IORequest *)&ir);
+}
+
+/* a look at the drive: the disc gone, or another one in? The DOS list is
+ * waited for at the start only; later a busy list means "next time" (who
+ * holds it may be waiting for us). */
+static void cd_poll(struct CD *c, int wait)
+{
+    struct DosLibrary *DOSBase = c->dos;
+    ULONG num;
+    int in, gone, come, ev = 0;
+
+    c->io.io_Command = TD_CHANGESTATE;
+    in = !DoIO((struct IORequest *)&c->io) && !c->io.io_Actual;
+    c->io.io_Command = TD_CHANGENUM;
+    DoIO((struct IORequest *)&c->io);
+    num = c->io.io_Actual;
+    gone = c->vol && (!in || num != c->changes);
+    come = in && num != c->tried && (gone || !c->vol);
+    if (!gone && !come && !(c->old && !c->oldused)) return;
+    if (wait) LockDosList(CD_LIST);
+    else if ((ULONG)AttemptLockDosList(CD_LIST) <= 1) return;
+    if (gone) {
+        struct DosList *v = c->vol;
+        c->vol = NULL;
+        c->bufsec = ~0UL;
+        if (c->used) {                                  /* it stays, not mounted, until its locks are gone */
+            v->dol_Task = NULL;
+            c->old = v;
+            c->oldused = c->used;
+            c->used = 0;
+        } else {
+            RemDosEntry(v);
+            FreeDosEntry(v);
+        }
+        ev = IECLASS_DISKREMOVED;
+    }
+    if (come) {
+        c->tried = c->changes = num;
+        cd_mount(c);
+        if (c->vol) ev = IECLASS_DISKINSERTED;
+    }
+    if (c->old && !c->oldused) {
+        RemDosEntry(c->old);
+        FreeDosEntry(c->old);
+        c->old = NULL;
+    }
+    UnLockDosList(CD_LIST);
+    if (ev && !wait) cd_event(c, (UBYTE)ev);
+}
+
+static void cd_timer(struct CD *c)
+{
+    c->tr.tr_node.io_Command = TR_ADDREQUEST;
+    c->tr.tr_time.tv_secs = 2;
+    c->tr.tr_time.tv_micro = 0;
+    SendIO((struct IORequest *)&c->tr);
+}
+
+/* what a packet starts from: 1 = a lock in Arg1, 2 = a lock in Arg2,
+ * 3 = one of our files in Arg1, 0 = neither */
+static int cd_kind(LONG type)
+{
+    switch (type) {
+    case ACTION_LOCATE_OBJECT: case ACTION_FREE_LOCK: case ACTION_COPY_DIR: case ACTION_PARENT:
+    case ACTION_EXAMINE_OBJECT: case ACTION_EXAMINE_NEXT: case ACTION_SAME_LOCK: case ACTION_INFO:
+        return 1;
+    case ACTION_FINDINPUT: case ACTION_FINDUPDATE: case ACTION_FH_FROM_LOCK:
+        return 2;
+    case ACTION_READ: case ACTION_SEEK: case ACTION_END: case ACTION_EXAMINE_FH: case ACTION_PARENT_FH:
+    case ACTION_COPY_DIR_FH:
+        return 3;
+    }
+    return 0;
 }
 
 void cdfs_main(void)
@@ -274,12 +397,11 @@ void cdfs_main(void)
     struct CD cd, *c = &cd;
     struct Message *msg;
     struct DosPacket *pkt;
-    struct MsgPort *ioport = NULL;
     int started = 0;
 
     memset(c, 0, sizeof(*c));
     c->port = &me->pr_MsgPort;
-    c->bufsec = ~0UL;
+    c->bufsec = c->tried = ~0UL;
     gvdev->dd_Library.lib_OpenCnt++;                    /* this code runs for good: no expunge */
     for (;;) {
         WaitPort(c->port);
@@ -289,7 +411,14 @@ void cdfs_main(void)
             struct CLock *l;
             struct CFile *f;
             LONG res1 = DOSFALSE, res2 = 0, a1, a2, a3;
+            BPTR volb, its;
+            int k;
 
+            if (msg == &c->tr.tr_node.io_Message) {     /* two seconds are over */
+                cd_poll(c, 0);
+                cd_timer(c);
+                continue;
+            }
             pkt = (struct DosPacket *)msg->mn_Node.ln_Name;
             a1 = pkt->dp_Arg1; a2 = pkt->dp_Arg2; a3 = pkt->dp_Arg3;
             if (!started) {
@@ -297,23 +426,42 @@ void cdfs_main(void)
                 struct DeviceNode *dn = (struct DeviceNode *)BADDR(a3);
                 struct FileSysStartupMsg *fs = (struct FileSysStartupMsg *)BADDR(a2);
                 started = 1;
-                if ((ioport = CreateMsgPort()) && (c->buf = AllocMem(CD_SEC, MEMF_24BITDMA | MEMF_PUBLIC))) {
-                    c->io.io_Message.mn_ReplyPort = ioport;
+                if ((c->dos = (struct DosLibrary *)OpenLibrary((STRPTR)"dos.library", 36)) &&
+                    (c->ioport = CreateMsgPort()) && (c->buf = AllocMem(CD_SEC, MEMF_24BITDMA | MEMF_PUBLIC))) {
+                    c->io.io_Message.mn_ReplyPort = c->ioport;
                     c->io.io_Message.mn_Length = sizeof(c->io);
-                    if (!OpenDevice((STRPTR)gv_devname, fs->fssm_Unit, (struct IORequest *)&c->io, 0))
-                        cd_mount(c);
+                    if (!OpenDevice((STRPTR)gv_devname, fs->fssm_Unit, (struct IORequest *)&c->io, 0)) {
+                        cd_poll(c, 1);
+                        c->tr.tr_node.io_Message.mn_ReplyPort = c->port;
+                        c->tr.tr_node.io_Message.mn_Length = sizeof(c->tr);
+                        if (!OpenDevice((STRPTR)"timer.device", UNIT_VBLANK, (struct IORequest *)&c->tr, 0))
+                            cd_timer(c);
+                    }
                 }
                 dn->dn_Task = c->port;
                 res1 = DOSTRUE;
                 goto reply;
             }
             if (pkt->dp_Type == ACTION_IS_FILESYSTEM) { res1 = DOSTRUE; goto reply; }
-            if (!c->vol) { res2 = ERROR_NO_DISK; goto reply; }
 
-            /* most packets start from a lock (Arg1, or Arg2 for the opens) */
-            l = (struct CLock *)BADDR(pkt->dp_Type == ACTION_FINDINPUT || pkt->dp_Type == ACTION_FINDUPDATE ||
-                                      pkt->dp_Type == ACTION_FH_FROM_LOCK ? a2 : a1);
-            f = (struct CFile *)a1;
+            /* what the packet starts from: a lock or a file, of the disc
+             * that is in or of one that was */
+            volb = MKBADDR(c->vol);
+            k = cd_kind(pkt->dp_Type);
+            l = (struct CLock *)BADDR(k == 1 ? a1 : k == 2 ? a2 : 0);
+            f = k == 3 ? (struct CFile *)a1 : NULL;
+            its = l ? l->fl.fl_Volume : f ? f->vol : volb;
+            if (its != volb) {
+                if (pkt->dp_Type == ACTION_FREE_LOCK || pkt->dp_Type == ACTION_END) {
+                    if (l) FreeMem(l, sizeof(*l)); else FreeMem(f, sizeof(*f));
+                    if (c->oldused) c->oldused--;
+                    res1 = DOSTRUE;
+                } else
+                    res2 = ERROR_DEVICE_NOT_MOUNTED;
+                goto reply;
+            }
+            if (!c->vol && pkt->dp_Type != ACTION_DISK_INFO) { res2 = ERROR_NO_DISK; goto reply; }
+
             switch (pkt->dp_Type) {
             case ACTION_LOCATE_OBJECT:
                 o = l ? l->o : c->root;
@@ -343,8 +491,8 @@ void cdfs_main(void)
             case ACTION_SAME_LOCK: {
                 struct CLock *m = (struct CLock *)BADDR(a2);
                 o = l ? l->o : c->root;
-                if (o.lba == (m ? m->o.lba : c->root.lba) && o.rsec == (m ? m->o.rsec : 0) &&
-                    o.roff == (m ? m->o.roff : 0))
+                if ((!m || m->fl.fl_Volume == volb) && o.lba == (m ? m->o.lba : c->root.lba) &&
+                    o.rsec == (m ? m->o.rsec : 0) && o.roff == (m ? m->o.roff : 0))
                     res1 = DOSTRUE;
                 break;
             }
@@ -376,6 +524,7 @@ void cdfs_main(void)
                 if ((res2 = cd_walk(c, &o, (const UBYTE *)BADDR(a3)))) break;
                 goto open;
             case ACTION_FH_FROM_LOCK:
+                if (!l) { res2 = ERROR_OBJECT_WRONG_TYPE; break; }
                 o = l->o;
             open:
                 if (o.dir) { res2 = ERROR_OBJECT_WRONG_TYPE; break; }
@@ -406,16 +555,19 @@ void cdfs_main(void)
                 struct InfoData *id = (struct InfoData *)BADDR(a1);
                 memset(id, 0, sizeof(*id));
                 id->id_DiskState = ID_WRITE_PROTECTED;
-                id->id_NumBlocks = id->id_NumBlocksUsed = c->blocks;
                 id->id_BytesPerBlock = CD_SEC;
-                id->id_DiskType = ID_DOS_DISK;
-                id->id_VolumeNode = MKBADDR(c->vol);
-                id->id_InUse = c->used ? DOSTRUE : DOSFALSE;
+                id->id_DiskType = ID_NO_DISK_PRESENT;
+                if (c->vol) {
+                    id->id_NumBlocks = id->id_NumBlocksUsed = c->blocks;
+                    id->id_DiskType = ID_DOS_DISK;
+                    id->id_VolumeNode = volb;
+                    id->id_InUse = c->used ? DOSTRUE : DOSFALSE;
+                }
                 res1 = DOSTRUE;
                 break;
             }
             case ACTION_CURRENT_VOLUME:
-                res1 = MKBADDR(c->vol);
+                res1 = volb;
                 break;
             case ACTION_FLUSH:
             case ACTION_INHIBIT:
