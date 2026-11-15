@@ -82,15 +82,24 @@ static volatile UBYTE *gb;          /* the board's base */
 #define WD_SOURCE_ID    0x16
 #define WD_STATUS       0x17
 #define WD_COMMAND      0x18
+#define WD_DATA         0x19
+
+#define DID_DPD         0x40        /* WD_DEST_ID: data phase direction in (Transfer Info) */
 
 #define CMD_WD_RESET    0x00
 #define CMD_WD_ABORT    0x01
+#define CMD_ASSERT_ATN  0x02
+#define CMD_NEGATE_ACK  0x03
+#define CMD_SEL_ATN     0x06
 #define CMD_SEL_ATN_XFER 0x08
+#define CMD_XFER_INFO   0x20
+#define CMD_SBT         0x80        /* single byte */
 
 #define ASR_INT         0x80
 #define ASR_LCI         0x40
 #define ASR_BSY         0x20
 #define ASR_CIP         0x10
+#define ASR_DBR         0x01
 
 #define CTL_DMA         0x80        /* single-byte DMA: GVP's controller */
 #define CTL_EDI         0x08        /* one interrupt at the end, not two */
@@ -100,7 +109,9 @@ static volatile UBYTE *gb;          /* the board's base */
 
 /* the chip's answers (SCSI status register) */
 #define CSR_RESET_EAF   0x01
+#define CSR_SELECT      0x11        /* selected (Select with ATN) */
 #define CSR_DONE        0x16        /* select-and-transfer completed */
+#define CSR_MSGIN_ACK   0x20        /* a message byte in, ACK still asserted */
 #define CSR_TIMEOUT     0x42        /* nobody answered the selection */
 #define CSR_UNEXP_DOUT  0x48        /* the target wants data out we don't have */
 #define CSR_UNEXP_DIN   0x49        /* the target has more data in than asked for */
@@ -138,6 +149,9 @@ struct GVUnit {
 
 /* private commands to the driver task */
 #define GV_PROBE    0x7fe0          /* io_Offset = unit number; io_Data <- the unit or NULL */
+#define GV_SYNC     0x7fe1          /* io_Length 1 = synchronous, 0 = asynchronous, 2 = ask;
+                                     * io_Actual <- the WD sync register | period << 8 (4 ns
+                                     * units) | offset << 16 | 1 << 24 when sync is wanted */
 #define GV_STATS    0x7ff0          /* io_Data/io_Length: a GVStats to fill; the counters start over */
 
 /* what the driver did since the last GV_STATS (tools/gvstat) */
@@ -189,6 +203,15 @@ static ULONG absent_at[7];          /* ticks + 1 when an id did not answer; 0 = 
 static UBYTE noboard;               /* no board: don't look again */
 static UBYTE board_ready;           /* the board found and its chip reset */
 static UBYTE romboot;               /* the ROM's mount at boot: no task, polled I/O */
+/* synchronous transfers, per SCSI id: off unless asked for (GV_SYNC, tools/gvsync) */
+static UBYTE syncreg[7];            /* the WD's sync register for that target, 0 = asynchronous */
+static UBYTE syncwant[7];           /* 1 = wanted, 2 = wanted and to be agreed again (a reset) */
+static UBYTE syncper[7], syncoff[7];    /* what the target agreed to */
+static UBYTE syncres[7];            /* how the last SDTR went (GV_SYNC, bits 28-31):
+                                     * 1 agreed, 2 no answer (straight to the command),
+                                     * 3 MESSAGE REJECT, 4 we rejected its answer; failed:
+                                     * 8 at the selection, 9 in the answer, 10 no command
+                                     * phase after it, 11 the command did not finish */
 
 /* The fast path: a plain read or write with a buffer the DMA reaches is
  * started in the caller's context (gv_beginio) and finished in the INT2
@@ -612,6 +635,7 @@ static int run_cmd(int id, int lun, const UBYTE *cdb, int cdblen,
     for (i = 0; i < 12; i++) wd_w(WD_CDB1 + i, i < cdblen ? cdb[i] : 0);
     wd_w(WD_TARGET_LUN, (UBYTE)lun);
     wd_w(WD_DEST_ID, (UBYTE)id);
+    wd_w(WD_SYNC, syncreg[id]);
     wd_w(WD_CONTROL, len ? CTL_DMA | CTL_EDI : CTL_EDI);
     set_tc(len);
     Enable();
@@ -670,16 +694,161 @@ static int run_cmd(int id, int lun, const UBYTE *cdb, int cdblen,
 
 /* ---- units -------------------------------------------------------------- */
 
+/* ---- synchronous transfers ---------------------------------------------- */
+
+/* the chip's data register ready: 1, or 0 after about 100 ms or an interrupt */
+static int dbr(void)
+{
+    ULONG n = 70000;
+    while (!(SASR & ASR_DBR))
+        if (!--n || (SASR & ASR_INT)) return 0;
+    return 1;
+}
+
+/* message bytes out (the target is in MESSAGE OUT): the chip's next status */
+static UBYTE msg_out(const UBYTE *m, int n)
+{
+    int i;
+    set_tc(n);
+    wd_w(WD_COMMAND, CMD_XFER_INFO);
+    for (i = 0; i < n; i++) {
+        if (!dbr()) return CSR_NONE;
+        wd_w(WD_DATA, m[i]);
+    }
+    return wait_int(1);
+}
+
+/* is the chip waiting in this bus phase (after a transfer or on a request)? */
+static int in_phase(UBYTE csr, int ph)
+{
+    return (csr & 0x0f) == (0x08 | ph) && ((csr & 0xf0) == 0x10 || (csr & 0xf0) == 0x80);
+}
+
+/* SDTR with the unit's target (SCSI-2 synchronous data transfer request):
+ * on = our fastest (2 chip cycles, about 4.8 MB/s, offset 12), off = asking
+ * for asynchronous transfers again. Select with ATN, IDENTIFY + SDTR out,
+ * the target's answer in, then the select-and-transfer goes on from the
+ * command phase with a TEST UNIT READY. A target that goes straight to the
+ * command phase, or answers MESSAGE REJECT, stays asynchronous; an answer
+ * we cannot do is rejected. Only the 14 MHz chip (12-15 MHz divisor, a
+ * cycle of 3 / 28.6 MHz = 105 ns, 26 in 4 ns units as NetBSD rounds it) is
+ * known here: on a board with the slower clock it stays asynchronous. */
+static void sync_set(struct GVUnit *un, int on)
+{
+    UBYTE msg[6], in[5], csr, sr = 0, per = 0, off = 0, res = 8;
+    int id = un->id, i, n = 0;
+
+    if (VERSION & VER_CLK10) on = 0;
+    msg[0] = 0x80 | un->lun;                        /* IDENTIFY, no disconnects */
+    msg[1] = 0x01; msg[2] = 3; msg[3] = 0x01;       /* extended, 3 bytes, SDTR */
+    msg[4] = 2 * 26;                                /* period, 4 ns units */
+    msg[5] = on ? 12 : 0;                           /* REQ/ACK offset; 0 = asynchronous */
+    chip_take();
+    Disable();
+    irq_new = 0;
+    SetSignal(0, intmask);
+    wd_w(WD_SYNC, 0);
+    wd_w(WD_CONTROL, CTL_EDI);                      /* programmed I/O */
+    wd_w(WD_DEST_ID, (UBYTE)id);
+    wd_w(WD_COMMAND, CMD_SEL_ATN);
+    Enable();
+    csr = wait_int(1);
+    if (csr == CSR_SELECT) csr = wait_int(1);
+    if (!in_phase(csr, 6)) goto fail;               /* no target, or no MESSAGE OUT */
+    csr = msg_out(msg, 6);
+    res = 9;
+    /* the answer: one byte (MESSAGE REJECT) or an extended message, a byte
+     * at a time; the chip stops with ACK asserted after each */
+    while (in_phase(csr, 7)) {
+        wd_w(WD_DEST_ID, (UBYTE)(id | DID_DPD));
+        wd_w(WD_COMMAND, CMD_SBT | CMD_XFER_INFO);
+        if (!dbr()) goto fail;
+        in[n++] = wd_r(WD_DATA);
+        if (wait_int(1) != CSR_MSGIN_ACK) goto fail;
+        if (in[0] == 0x01 && n < 5) {               /* more of it to come */
+            wd_w(WD_COMMAND, CMD_NEGATE_ACK);
+            csr = wait_int(1);
+            continue;
+        }
+        if (in[0] == 0x01 && in[1] == 3 && in[2] == 0x01) {
+            /* the target's SDTR: the slowest of both periods, its offset */
+            per = in[3];
+            off = in[4];
+            res = 1;
+            for (i = 2; i < 9 && (UWORD)(i * 26) < per; i++) ;   /* cycles: no division, libgcc is a kilobyte */
+            if (!off) per = 0;
+            else if (i <= 8 && off <= 12) sr = (UBYTE)(((i & 7) << 4) | off);
+            else {                                  /* we can't: MESSAGE REJECT */
+                per = off = 0;
+                res = 4;
+                wd_w(WD_COMMAND, CMD_ASSERT_ATN);
+                wd_w(WD_COMMAND, CMD_NEGATE_ACK);
+                csr = wait_int(1);
+                if (!in_phase(csr, 6)) goto fail;
+                msg[0] = 0x07;
+                csr = msg_out(msg, 1);
+                break;
+            }
+        } else if (in[0] != 0x07) goto fail;        /* not an answer we know */
+        else res = 3;
+        wd_w(WD_COMMAND, CMD_NEGATE_ACK);
+        csr = wait_int(1);
+        break;
+    }
+    if (res == 9) res = 2;                          /* no message in: no answer */
+    syncres[id] = res;
+    res = 10;
+    if (!in_phase(csr, 2)) goto fail;               /* on to the command */
+    Disable();
+    wd_w(WD_SYNC, sr);
+    wd_w(WD_DEST_ID, (UBYTE)id);
+    wd_w(WD_OWN_ID, 6);
+    for (i = 0; i < 12; i++) wd_w(WD_CDB1 + i, 0); /* TEST UNIT READY */
+    wd_w(WD_TARGET_LUN, un->lun);
+    set_tc(0);
+    irq_new = 0;
+    wd_w(WD_PHASE, 0x30);
+    wd_w(WD_COMMAND, CMD_SEL_ATN_XFER);
+    Enable();
+    res = 11;
+    if (wait_int(2) != CSR_DONE) goto fail;         /* a CHECK CONDITION is all right */
+    syncreg[id] = sr;
+    syncper[id] = per;
+    syncoff[id] = off;
+    chip_busy = 0;
+    return;
+fail:
+    Disable(); wd_w(WD_COMMAND, CMD_WD_ABORT); Enable();
+    wait_int(1);
+    wd_reset();
+    syncreg[id] = syncper[id] = syncoff[id] = 0;
+    syncres[id] = res;
+    chip_busy = 0;
+}
+
+/* a command to a unit: with its target's transfer agreement, made again
+ * after the target was reset, given up (asynchronous) when a synchronous
+ * transfer went wrong */
 static int unit_cmd(struct GVUnit *un, const UBYTE *cdb, int cdblen, UBYTE *data, ULONG len, int out,
                     ULONG *actual)
 {
-    return run_cmd(un->id, un->lun, cdb, cdblen, data, len, out, actual);
+    int st, id = un->id;
+    if (syncwant[id] > 1) { syncwant[id] = 1; sync_set(un, 1); }
+    st = run_cmd(id, un->lun, cdb, cdblen, data, len, out, actual);
+    if (st == GV_PHASE && syncreg[id]) { syncwant[id] = 0; sync_set(un, 0); }
+    return st;
 }
 
 static int request_sense(struct GVUnit *un, UBYTE *buf, int len, ULONG *got)
 {
     UBYTE cdb[6] = { 0x03, 0, 0, 0, (UBYTE)len, 0 };
-    return unit_cmd(un, cdb, 6, buf, len, 0, got);
+    int st = unit_cmd(un, cdb, 6, buf, len, 0, got);
+    /* UNIT ATTENTION, power on or reset: the target is asynchronous again */
+    if (st == 0 && *got >= 13 && (buf[2] & 15) == 6 && buf[12] == 0x29 && syncreg[un->id]) {
+        syncreg[un->id] = 0;
+        if (syncwant[un->id]) syncwant[un->id] = 2;
+    }
+    return st;
 }
 
 /* about a second: the watchdog's next tick with the task, a count without
@@ -930,7 +1099,7 @@ static int needs_task(UWORD cmd)
     case CMD_READ: case CMD_WRITE: case TD_FORMAT: case TD_READ64: case TD_WRITE64: case TD_FORMAT64:
     case NSCMD_TD_READ64: case NSCMD_TD_WRITE64: case NSCMD_TD_FORMAT64: case HD_SCSICMD:
     case TD_GETGEOMETRY: case TD_CHANGESTATE: case TD_EJECT: case TD_MOTOR: case CMD_UPDATE:
-    case CMD_RESET: case CMD_FLUSH: case GV_PROBE:
+    case CMD_RESET: case CMD_FLUSH: case GV_PROBE: case GV_SYNC:
         return 1;
     }
     return 0;
@@ -956,6 +1125,11 @@ static void perform(struct IOStdReq *io)
     case HD_SCSICMD:        scsicmd(io); break;
     case TD_GETGEOMETRY:    geometry(io); break;
     case GV_PROBE:          probe(io); break;
+    case GV_SYNC:
+        if (io->io_Length < 2) { syncwant[un->id] = (UBYTE)io->io_Length; sync_set(un, io->io_Length); }
+        io->io_Actual = syncreg[un->id] | (ULONG)syncper[un->id] << 8 | (ULONG)syncoff[un->id] << 16 |
+                        (ULONG)(syncwant[un->id] != 0) << 24 | (ULONG)syncres[un->id] << 28;
+        break;
     case TD_CHANGESTATE:
         io->io_Actual = medium_in(un) ? 0 : 1;  /* 0 = a disk is in */
         break;
@@ -1410,6 +1584,7 @@ go:
     for (i = 0; i < 12; i++) wd_w(WD_CDB1 + i, i < 10 ? cdb[i] : 0);
     wd_w(WD_TARGET_LUN, un->lun);
     wd_w(WD_DEST_ID, un->id);
+    wd_w(WD_SYNC, syncreg[un->id]);
     wd_w(WD_CONTROL, CTL_DMA | CTL_EDI);
     set_tc(len);
     stats.cmds++;

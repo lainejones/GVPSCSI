@@ -4,7 +4,7 @@ CC      = m68k-amigaos-gcc
 CFLAGS  = -m68000 -Os -noixemul -Wall -Wno-pointer-sign -fomit-frame-pointer $(if $(DEBUG),-DGVDEBUG)
 OUT     = out
 
-all: $(OUT)/gvpscsi.device $(OUT)/gvbench $(OUT)/gvstat $(OUT)/resmods $(OUT)/segtest $(OUT)/gvpscsi.rom $(OUT)/rdbseg
+all: $(OUT)/gvpscsi.device $(OUT)/gvbench $(OUT)/gvstat $(OUT)/resmods $(OUT)/segtest $(OUT)/gvpscsi.rom $(OUT)/rdbseg $(OUT)/gvsync
 
 # 68000: the A530 is an A500 board, the HC+8 sits in 68000 A2000s too
 $(OUT)/gvpscsi.device: dev/start.S dev/gvp.c dev/rdbmountcore.h dev/cdfs.h
@@ -19,6 +19,11 @@ clean:
 $(OUT)/gvbench: tools/gvbench.c
 	@mkdir -p $(OUT)
 	$(CC) -m68000 -Os -noixemul -Wall -Wno-pointer-sign -s -o $@ $< -lamiga
+
+# synchronous transfers for one target (GV_SYNC)
+$(OUT)/gvsync: tools/gvsync.c
+	@mkdir -p $(OUT)
+	$(CC) -m68000 -Os -noixemul -Wall -Wno-pointer-sign -s -o $@ $<
 
 # the driver's counters (GV_STATS)
 $(OUT)/gvstat: tools/gvstat.c
