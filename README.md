@@ -120,6 +120,15 @@ synchronous for it; after a target reset (UNIT ATTENTION, power on or
 reset) it asks again. Only boards whose chip runs at 14 MHz are handled;
 on the slower clock it stays asynchronous.
 
+Synchronous transfers are checked for parity, asynchronous ones are not
+(as under 4.15). For a synchronous target the chip stops on a SCSI parity
+error in a byte it reads; a target that reports a parity error in a byte we
+sent (ABORTED COMMAND, 0x47) counts too. Either way the target goes back to
+asynchronous and the command is sent once more, so a bad cable or
+termination costs speed instead of corrupting a file. `gvsync` then says
+"a parity error: back to asynchronous". A tape is not sent the command
+again: the driver reports the error instead.
+
 Tested in WinUAE only, where the emulated drives do not answer SDTR: the
 request and the fallback work, the synchronous transfers themselves have
 not run anywhere yet. Try it on a scratch disk first; on the original

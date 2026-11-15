@@ -103,6 +103,7 @@ static volatile UBYTE *gb;          /* the board's base */
 
 #define CTL_DMA         0x80        /* single-byte DMA: GVP's controller */
 #define CTL_EDI         0x08        /* one interrupt at the end, not two */
+#define CTL_HSP         0x01        /* halt on a SCSI parity error (synchronous targets only) */
 
 #define OWN_EAF         0x08        /* advanced features: the CDB size register for odd groups */
 #define OWN_FS_12_15    0x40
@@ -113,6 +114,7 @@ static volatile UBYTE *gb;          /* the board's base */
 #define CSR_DONE        0x16        /* select-and-transfer completed */
 #define CSR_MSGIN_ACK   0x20        /* a message byte in, ACK still asserted */
 #define CSR_TIMEOUT     0x42        /* nobody answered the selection */
+#define CSR_PARITY      0x43        /* a parity error in (0x44: with ATN asserted) */
 #define CSR_UNEXP_DOUT  0x48        /* the target wants data out we don't have */
 #define CSR_UNEXP_DIN   0x49        /* the target has more data in than asked for */
 #define CSR_UNEXP_STAT  0x4b        /* the target went to status early (short transfer) */
@@ -132,6 +134,7 @@ static volatile UBYTE *gb;          /* the board's base */
 #define GV_NOTARGET (-1)
 #define GV_PHASE    (-2)            /* the conversation went wrong; the chip was reset */
 #define GV_NOMEM    (-3)
+#define GV_PARITY   (-4)            /* a parity error in (only checked on a synchronous target) */
 
 struct GVUnit {
     struct Unit u;
@@ -359,6 +362,8 @@ static void fast_finish(UBYTE csr)
     ULONG got = fast_len - wd_tc();
     int st = -1;
     if (csr == CSR_DONE) st = wd_r(WD_TARGET_LUN);
+    else if ((csr & 0xfe) == CSR_PARITY)        /* the task drops the target to asynchronous first */
+        syncwant[((struct GVUnit *)io->io_Unit)->id] = 3;
     fast_io = NULL;
     if (st != 0 || got > fast_len) { fast_fallback(io); return; }
     dma_stop();
@@ -636,7 +641,7 @@ static int run_cmd(int id, int lun, const UBYTE *cdb, int cdblen,
     wd_w(WD_TARGET_LUN, (UBYTE)lun);
     wd_w(WD_DEST_ID, (UBYTE)id);
     wd_w(WD_SYNC, syncreg[id]);
-    wd_w(WD_CONTROL, len ? CTL_DMA | CTL_EDI : CTL_EDI);
+    wd_w(WD_CONTROL, (len ? CTL_DMA | CTL_EDI : CTL_EDI) | (syncreg[id] ? CTL_HSP : 0));
     set_tc(len);
     Enable();
     csr = sat(0x00) ? wait_int(budget(cdb[0])) : CSR_NONE;
@@ -648,6 +653,7 @@ static int run_cmd(int id, int lun, const UBYTE *cdb, int cdblen,
         }
         if (csr == CSR_DONE) { st = wd_r(WD_TARGET_LUN); break; }
         if (csr == CSR_TIMEOUT) { st = GV_NOTARGET; break; }
+        if ((csr & 0xfe) == CSR_PARITY) { st = GV_PARITY; got = 0; }   /* the chip lets go below */
         if ((csr == CSR_UNEXP_STAT || csr == CSR_SRV_STAT) && ++resumes < 8) {
             csr = sat(0x46) ? wait_int(budget(cdb[0])) : CSR_NONE;
             continue;
@@ -826,17 +832,32 @@ fail:
     chip_busy = 0;
 }
 
+/* the target goes back to asynchronous for good (until gvsync ON): why, for GV_SYNC */
+static void sync_drop(struct GVUnit *un, UBYTE why)
+{
+    syncwant[un->id] = 0;
+    sync_set(un, 0);
+    syncreg[un->id] = 0;                            /* even if it didn't hear us */
+    syncres[un->id] = why;
+}
+
 /* a command to a unit: with its target's transfer agreement, made again
- * after the target was reset, given up (asynchronous) when a synchronous
- * transfer went wrong */
+ * after the target was reset. When a synchronous transfer goes wrong (a
+ * parity error in, which the chip checks only for synchronous targets, or
+ * the conversation broke) the target goes back to asynchronous and the
+ * command is sent once more - not to a tape, where that would skip data */
 static int unit_cmd(struct GVUnit *un, const UBYTE *cdb, int cdblen, UBYTE *data, ULONG len, int out,
                     ULONG *actual)
 {
     int st, id = un->id;
-    if (syncwant[id] > 1) { syncwant[id] = 1; sync_set(un, 1); }
+    if (syncwant[id] == 3) sync_drop(un, 5);       /* the fast path saw a parity error */
+    else if (syncwant[id] > 1) { syncwant[id] = 1; sync_set(un, 1); }
     st = run_cmd(id, un->lun, cdb, cdblen, data, len, out, actual);
-    if (st == GV_PHASE && syncreg[id]) { syncwant[id] = 0; sync_set(un, 0); }
-    return st;
+    if ((st == GV_PHASE || st == GV_PARITY) && syncreg[id]) {
+        sync_drop(un, st == GV_PARITY ? 5 : 6);
+        if (un->devtype != 1) st = run_cmd(id, un->lun, cdb, cdblen, data, len, out, actual);
+    }
+    return st == GV_PARITY ? GV_PHASE : st;
 }
 
 static int request_sense(struct GVUnit *un, UBYTE *buf, int len, ULONG *got)
@@ -848,6 +869,9 @@ static int request_sense(struct GVUnit *un, UBYTE *buf, int len, ULONG *got)
         syncreg[un->id] = 0;
         if (syncwant[un->id]) syncwant[un->id] = 2;
     }
+    /* ABORTED COMMAND, SCSI parity error: the target saw a bad byte from us */
+    if (st == 0 && *got >= 13 && (buf[2] & 15) == 11 && buf[12] == 0x47 && syncreg[un->id])
+        sync_drop(un, 5);
     return st;
 }
 
@@ -1007,6 +1031,10 @@ static void rw(struct IOStdReq *io, int out, int is64)
                      * removable medium may have been swapped */
                     if (un->removable) { fire_change(un); un->medium = 1; }
                     else if (!retried) { retried = 1; io->io_Error = 0; continue; }
+                }
+                /* a parity error the target saw: once more (asynchronous now) */
+                if ((sense_buf[2] & 0x0f) == 11 && sense_buf[12] == 0x47 && !retried) {
+                    retried = 1; io->io_Error = 0; continue;
                 }
             }
             io->io_Actual = done;
@@ -1585,7 +1613,7 @@ go:
     wd_w(WD_TARGET_LUN, un->lun);
     wd_w(WD_DEST_ID, un->id);
     wd_w(WD_SYNC, syncreg[un->id]);
-    wd_w(WD_CONTROL, CTL_DMA | CTL_EDI);
+    wd_w(WD_CONTROL, CTL_DMA | CTL_EDI | (syncreg[un->id] ? CTL_HSP : 0));
     set_tc(len);
     stats.cmds++;
     wd_w(WD_PHASE, 0);

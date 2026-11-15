@@ -52,7 +52,9 @@ int main(void)
             {
                 static const char *const how[16] = {
                     "", "agreed", "the target did not answer", "the target answered MESSAGE REJECT",
-                    "its answer could not be done, rejected", "", "", "",
+                    "its answer could not be done, rejected",
+                    "a parity error: back to asynchronous",
+                    "a transfer went wrong: back to asynchronous", "",
                     "failed at the selection", "failed reading the answer",
                     "failed: no command phase after it", "failed: the command did not finish" };
                 ULONG r = a >> 28;
