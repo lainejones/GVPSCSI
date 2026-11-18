@@ -107,6 +107,11 @@ static volatile UBYTE *gb;          /* the board's base */
 
 #define OWN_EAF         0x08        /* advanced features: the CDB size register for odd groups */
 #define OWN_FS_12_15    0x40
+/* WD_SYNC for an asynchronous target: offset 0, and the transfer period the
+ * chip paces its REQ/ACK by even then. 0 is its slowest (8 clock cycles a
+ * byte): 1.1 MB/s on an A530 where GVP's 4.15 does 2.1. 4 cycles: 2.2 MB/s,
+ * and 3 or 2 gain nothing more (measured, BlueSCSI v2, 1 MB reads) */
+#define ASYNC_TP        0x40
 
 /* the chip's answers (SCSI status register) */
 #define CSR_RESET_EAF   0x01
@@ -725,7 +730,7 @@ static int run_cmd(int id, int lun, const UBYTE *cdb, int cdblen,
      * phase goes the other way (CSR $49 before a byte has moved, the
      * target left holding REQ); WinUAE doesn't check it */
     wd_w(WD_DEST_ID, (UBYTE)(len && !out ? id | DID_DPD : id));
-    wd_w(WD_SYNC, syncreg[id]);
+    wd_w(WD_SYNC, syncreg[id] ? syncreg[id] : ASYNC_TP);
     wd_w(WD_CONTROL, (len ? CTL_DMA | CTL_EDI : CTL_EDI) | (syncreg[id] ? CTL_HSP : 0));
     set_tc(len);
     Enable();
@@ -1733,7 +1738,7 @@ go:
     for (i = 0; i < 12; i++) wd_w(WD_CDB1 + i, i < 10 ? cdb[i] : 0);
     wd_w(WD_TARGET_LUN, un->lun);
     wd_w(WD_DEST_ID, out ? un->id : un->id | DID_DPD);
-    wd_w(WD_SYNC, syncreg[un->id]);
+    wd_w(WD_SYNC, syncreg[un->id] ? syncreg[un->id] : ASYNC_TP);
     wd_w(WD_CONTROL, CTL_DMA | CTL_EDI | (syncreg[un->id] ? CTL_HSP : 0));
     set_tc(len);
     stats.cmds++;
