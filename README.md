@@ -4,7 +4,7 @@ A new driver and boot ROM for GVP's Series II SCSI controllers: the A530 (A500
 side-car), the A2000 HC+8, and the SCSI part of the G-Force and Combo
 accelerators. It replaces GVP's `gvpscsi.device` 4.15 and its EPROM.
 
-**Status: beta (1.0b7).** Driver and ROM boot are tested in WinUAE (A500 + A530,
+**Status: beta (1.0b8).** Driver and ROM boot are tested in WinUAE (A500 + A530,
 Kickstart/OS 3.2.3, FFS and PFS3) and, since 1.0b5, from an EPROM in a real A530
 on an A500 with a BlueSCSI v2: it boots OS 3.2 from PFS3 partitions with a
 DaynaPORT network adapter on the same bus, and reads 64 KB requests at about
@@ -60,8 +60,11 @@ READ(10) / WRITE(10) with a 32-bit block number. So:
   partition made under 4.15 can stay as it is.
 
 A fixed disk that answers a transfer with UNIT ATTENTION gets the transfer
-once more before an error is reported; under 4.15 that error reaches the
-file system (PFS3's read error 172 on the A500).
+once more before an error is reported. A drive the driver knows that does
+not answer its selection is asked again for about 5 seconds: a BlueSCSI can
+be deaf for a moment (after a bus reset, or while its Wi-Fi joins), and
+without that the file system gets a selection time-out at once (PFS3's
+"Error 172", seen on the A500 under 4.15 as well).
 
 ## Booting from a CD
 

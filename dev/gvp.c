@@ -960,10 +960,17 @@ static void sync_drop(struct GVUnit *un, UBYTE why)
 static int unit_cmd(struct GVUnit *un, const UBYTE *cdb, int cdblen, UBYTE *data, ULONG len, int out,
                     ULONG *actual)
 {
-    int st, id = un->id;
+    int st, id = un->id, k;
     if (syncwant[id] == 3) sync_drop(un, 5);       /* the fast path saw a parity error */
     else if (syncwant[id] > 1) { syncwant[id] = 1; sync_set(un, 1); }
     st = run_cmd(id, un->lun, cdb, cdblen, data, len, out, actual);
+    /* a unit we know that does not answer the selection: asked again for
+     * about 5 s (20 x 250 ms) before the error goes up. A BlueSCSI is deaf
+     * for a moment after its watchdog reset the bus or while its Wi-Fi
+     * joins; PFS3 puts up "Error 172" for the first selection time-out.
+     * Nothing was sent, so any device can be asked again. */
+    for (k = 0; st == GV_NOTARGET && units[id + 10 * un->lun] == un && k < 20; k++)
+        st = run_cmd(id, un->lun, cdb, cdblen, data, len, out, actual);
     if ((st == GV_PHASE || st == GV_PARITY) && syncreg[id]) {
         sync_drop(un, st == GV_PARITY ? 5 : 6);
         if (un->devtype != 1) st = run_cmd(id, un->lun, cdb, cdblen, data, len, out, actual);

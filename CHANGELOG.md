@@ -1,5 +1,11 @@
 # Changes
 
+## 1.0b8 (18.11.2026)
+
+- A unit the driver knows that does not answer its selection is asked again
+  for about 5 s before the error is reported. A BlueSCSI missed a selection
+  now and then, and PFS3 put up "Read Error 172" for it.
+
 ## 1.0b7 (18.11.2026)
 
 - After a short transfer's status byte is read by hand, the driver waits the
