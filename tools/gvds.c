@@ -20,14 +20,14 @@
 #include <string.h>
 #include <stdarg.h>
 
-static const char ver[] __attribute__((used)) = "$VER: gvds 1.0 (17.11.2026) GVPSCSI";
+static const char ver[] __attribute__((used)) = "$VER: gvds 1.1 (17.11.2026) GVPSCSI";
 
 struct GVStats { ULONG cmds, isr_calls, isr_ours, bsy_spins, waits, bounced, timeouts, romstep, rommounted,
                  romnode_type, romnode_name, romnode_addr, open1_type, open1_name, scan_nodes, scan_startup, scan_dev,
                  romfs, fast, fast_fb,
                  fb_csr, fails, fail_csr, fail_cdb0, fail_cdb1, fail_len, fail_got, fail_data, parity, aborts; };
 
-static BPTR logfh;
+static STRPTR logname;
 static struct IOStdReq *io;
 
 static void out(const char *fmt, ...)
@@ -39,7 +39,10 @@ static void out(const char *fmt, ...)
     va_end(ap);
     printf("%s", line);
     fflush(stdout);
-    if (logfh) Write(logfh, line, strlen(line));
+    if (logname) {                      /* open, append, close: a hang still leaves the lines on disk */
+        BPTR fh = Open(logname, MODE_READWRITE);
+        if (fh) { Seek(fh, 0, OFFSET_END); Write(fh, line, strlen(line)); Close(fh); }
+    }
 }
 
 /* the driver's counters (they start over): what it saw of the last failure */
@@ -123,7 +126,7 @@ int main(void)
     cnt = args[2] ? *(LONG *)args[2] : 7;
     sweep = args[3] ? *(LONG *)args[3] : 200000;
     if (cnt < 1 || cnt > 128) cnt = 7;
-    if (args[4] && (logfh = Open((STRPTR)args[4], MODE_READWRITE))) Seek(logfh, 0, OFFSET_END);
+    logname = (STRPTR)args[4];
     port = CreateMsgPort();
     io = port ? (struct IOStdReq *)CreateIORequest(port, sizeof(*io)) : NULL;
     fast = AllocMem(65536, MEMF_PUBLIC | MEMF_CLEAR);       /* fast RAM first, if there is any */
@@ -132,7 +135,7 @@ int main(void)
     if (!io || !fast || !chip || !ref) { out("gvds: no memory\n"); return 20; }
     if (OpenDevice((STRPTR)"gvpscsi.device", unit, (struct IORequest *)io, 0)) { out("gvds: can't open unit %lu\n", unit); return 20; }
     DateStamp(&ds);
-    out("\ngvds 1.0: unit %lu, %lu+%lu, sweep %lu blocks (min %ld tick %ld)\n", unit, blk, cnt, sweep, ds.ds_Minute, ds.ds_Tick);
+    out("\ngvds 1.1: unit %lu, %lu+%lu, sweep %lu blocks (min %ld tick %ld)\n", unit, blk, cnt, sweep, ds.ds_Minute, ds.ds_Tick);
     drvstat();                                              /* start the counters over */
 
     out("PFS3's read, fast then chip RAM:\n");
@@ -152,8 +155,18 @@ int main(void)
     DateStamp(&ds);
     t0 = ds.ds_Minute * 3000 + ds.ds_Tick;
     for (b = 0; b < sweep && fails < 10; b += 128) {
+        ULONG r0, r1;
         if (SetSignal(0, SIGBREAKF_CTRL_C) & SIGBREAKF_CTRL_C) { out("  ^C at %lu\n", b); break; }
+        if (!(b & 16383)) {
+            DateStamp(&ds);
+            out("  at block %lu, %lu s\n", b, (ds.ds_Minute * 3000 + ds.ds_Tick - t0) / 50);
+        }
+        DateStamp(&ds);
+        r0 = ds.ds_Minute * 3000 + ds.ds_Tick;
         if (ds_read(b, 128, fast, 1)) fails++;
+        DateStamp(&ds);
+        r1 = ds.ds_Minute * 3000 + ds.ds_Tick;
+        if (r1 - r0 > 100) { out("  %lu+128 took %lu s\n", b, (r1 - r0) / 50); drvstat(); }
     }
     DateStamp(&ds);
     out("sweep done to %lu: %lu failure(s), %lu s\n", b, fails, (ds.ds_Minute * 3000 + ds.ds_Tick - t0) / 50);
@@ -162,7 +175,6 @@ int main(void)
     FreeMem(fast, 65536); FreeMem(chip, 65536); FreeMem(ref, 65536);
     DeleteIORequest((struct IORequest *)io);
     DeleteMsgPort(port);
-    if (logfh) Close(logfh);
     FreeArgs(rda);
     return 0;
 }
