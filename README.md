@@ -4,10 +4,12 @@ A new driver and boot ROM for GVP's Series II SCSI controllers: the A530 (A500
 side-car), the A2000 HC+8, and the SCSI part of the G-Force and Combo
 accelerators. It replaces GVP's `gvpscsi.device` 4.15 and its EPROM.
 
-**Status: beta (1.0b4).** Driver and ROM boot are tested in WinUAE (A500 + A530,
-Kickstart/OS 3.2.3, FFS and PFS3). Benchmarks on the real A500 have so far been
-run only with GVP's 4.15 driver. The next step is burning the ROM onto an EPROM for
-the A500's A530.
+**Status: beta (1.0b5).** Driver and ROM boot are tested in WinUAE (A500 + A530,
+Kickstart/OS 3.2.3, FFS and PFS3) and, since 1.0b5, from an EPROM in a real A530
+on an A500 with a BlueSCSI v2: it boots OS 3.2 from PFS3 partitions with a
+DaynaPORT network adapter on the same bus, and reads 64 KB requests at about
+1.5 MB/s where GVP's 4.15 does 1.4. Still untested on the real board: booting from
+CD, synchronous transfers, other SCSI devices.
 
 ## What it does
 
