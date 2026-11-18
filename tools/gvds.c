@@ -23,7 +23,7 @@
 static const char ver[] __attribute__((used)) = "$VER: gvds 1.1 (17.11.2026) GVPSCSI";
 
 struct GVStats { ULONG cmds, isr_calls, isr_ours, bsy_spins, waits, bounced, timeouts, romstep, rommounted,
-                 romnode_type, romnode_name, romnode_addr, open1_type, open1_name, scan_nodes, scan_startup, scan_dev,
+                 spare[8],
                  romfs, fast, fast_fb,
                  fb_csr, fails, fail_csr, fail_cdb0, fail_cdb1, fail_len, fail_got, fail_data, parity, aborts, handst; };
 

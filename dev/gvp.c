@@ -174,14 +174,7 @@ struct GVStats {
     ULONG timeouts;
     ULONG romstep;          /* how far the ROM's boot-time mount got (gv_rommount) */
     ULONG rommounted;       /* partitions it put on the boot list */
-    ULONG romnode_type;     /* our first boot node's ln_Type (+$100) as AddBootNode left it, and */
-    ULONG romnode_name;     /* its ln_Name: strap boots from NT_BOOTNODE nodes */
-    ULONG romnode_addr;     /* the node itself */
-    ULONG open1_type;       /* the same node at the first open after the ROM's mount (strap's) */
-    ULONG open1_name;
-    ULONG scan_nodes;       /* what the scan at the end of the ROM's mount saw: nodes on the list, */
-    ULONG scan_startup;     /* the first one's dn_Startup, and */
-    ULONG scan_dev;         /* the first 4 bytes of its device name BSTR */
+    ULONG spare[8];         /* (boot-node debugging up to 1.0b5; kept so the layout stays) */
     ULONG romfs;            /* file systems loaded from RDBs at ROM boot */
     ULONG fast;             /* reads/writes finished on the fast path (started in the caller, ended in the ISR) */
     ULONG fast_fb;          /* ... handed to the task instead (an error, a time-out) */
@@ -195,7 +188,6 @@ struct GVStats {
     ULONG aborts;           /* ABORT messages to a target left in MESSAGE OUT */
     ULONG handst;           /* status bytes read by hand (short transfers) */
 };
-static struct BootNode *rom_bn;
 static struct GVStats stats;
 
 /* ---- state -------------------------------------------------------------- */
@@ -1187,7 +1179,7 @@ static void scsicmd(struct IOStdReq *io)
 
     UWORD n;
 
-    if (!sc || io->io_Length < sizeof(struct SCSICmd) || !sc->scsi_CmdLength || sc->scsi_CmdLength > 16
+    if (!sc || io->io_Length < sizeof(struct SCSICmd) || !sc->scsi_Command || !sc->scsi_CmdLength || sc->scsi_CmdLength > 16
         || sc->scsi_Length > 0xffffffUL) {                  /* the chip counts 24 bits */
         io->io_Error = IOERR_BADLENGTH;
         return;
@@ -1611,10 +1603,6 @@ void gv_open(REG(a1, struct IOStdReq *io), REG(d0, ULONG unitnum), REG(d1, ULONG
     int id = unitnum % 10, lun = unitnum / 10;
 
     dev->dd_Library.lib_OpenCnt++;          /* no expunge while we may Wait() */
-    if (rom_bn && !romboot && !stats.open1_type) {
-        stats.open1_type = rom_bn->bn_Node.ln_Type | 0x100;
-        stats.open1_name = (ULONG)rom_bn->bn_Node.ln_Name;
-    }
     ObtainSemaphore(&openlock);
     io->io_Error = IOERR_OPENFAIL;
     /* the task, when it can start; without one (the ROM's mount, strap
@@ -1934,7 +1922,7 @@ static void gv_rommount(struct ConfigDev *cd)
          * in bn_Flags and the partition's name in ln_Name, and strap passes
          * it over; GVP's 4.15 (and strap's own floppy nodes) carry
          * NT_BOOTNODE, no flags and the board's ConfigDev. Ours get the same
-         * (what AddBootNode left is recorded for gvstat). */
+         */
         {
             struct BootNode *bn;
             Forbid();
@@ -1944,18 +1932,8 @@ static void gv_rommount(struct ConfigDev *cd)
                 struct FileSysStartupMsg *f = dn && (ULONG)dn->dn_Startup > 0x1000 ? (struct FileSysStartupMsg *)BADDR(dn->dn_Startup) : NULL;
                 const UBYTE *nm = f ? (const UBYTE *)BADDR(f->fssm_Device) : NULL;
                 int k, same = nm && (nm[0] == 14 || nm[0] == 15);     /* MakeDosNode's copy counts the NUL */
-                if (!stats.scan_nodes++) {
-                    stats.scan_startup = dn ? (ULONG)dn->dn_Startup : 0xdead;
-                    stats.scan_dev = nm ? ((ULONG)nm[0] << 24 | (ULONG)nm[1] << 16 | (ULONG)nm[2] << 8 | nm[3]) : 0xbad;
-                }
                 for (k = 0; same && k < 14; k++) if (nm[1 + k] != gv_devname[k]) same = 0;
                 if (!same) continue;
-                if (!stats.romnode_type) {
-                    stats.romnode_type = bn->bn_Node.ln_Type | 0x100;
-                    stats.romnode_name = (ULONG)bn->bn_Node.ln_Name;
-                    stats.romnode_addr = (ULONG)bn;
-                    rom_bn = bn;
-                }
                 bn->bn_Node.ln_Type = NT_BOOTNODE;
                 bn->bn_Node.ln_Name = (char *)cd;
                 bn->bn_Flags = 0;

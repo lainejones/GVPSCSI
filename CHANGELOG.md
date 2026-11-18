@@ -1,5 +1,12 @@
 # Changes
 
+## 1.0b6 (18.11.2026)
+
+- The counters that recorded the boot node for gvstat (debugging from the
+  first ROM boots) are gone: about 170 bytes of the ROM are free again.
+  The layout of the counters is unchanged; gvstat 1.4 no longer prints them.
+- HD_SCSICMD without a command pointer is refused (IOERR_BADLENGTH).
+
 ## 1.0b5 (18.11.2026)
 
 The first version that ran from an EPROM in a real A530 (A500, BlueSCSI v2

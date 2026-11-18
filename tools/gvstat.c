@@ -11,10 +11,10 @@
 #include <proto/dos.h>
 #include <stdio.h>
 
-static const char ver[] __attribute__((used)) = "$VER: gvstat 1.3 (17.11.2026) GVPSCSI";
+static const char ver[] __attribute__((used)) = "$VER: gvstat 1.4 (18.11.2026) GVPSCSI";
 
 struct GVStats { ULONG cmds, isr_calls, isr_ours, bsy_spins, waits, bounced, timeouts, romstep, rommounted,
-                 romnode_type, romnode_name, romnode_addr, open1_type, open1_name, scan_nodes, scan_startup, scan_dev,
+                 spare[8],
                  romfs, fast, fast_fb,
                  fb_csr, fails, fail_csr, fail_cdb0, fail_cdb1, fail_len, fail_got, fail_data, parity, aborts, handst; };
 #define OLDSIZE (20 * 4)
@@ -39,18 +39,13 @@ int main(void)
             printf("gvstat: this gvpscsi.device has no counters (or older ones)\n");
         else
             printf("commands %lu  INT2 calls %lu (ours %lu)  busy polls %lu  waits %lu  bounced %lu  timeouts %lu\n"
-                   "ROM mount: step %lu (0 none, 1 entered, 2 buffer, 3 board, 4 expansion, 5 done, 9 left button: skipped), %lu partition(s);"
-                   " boot node $%08lx as AddBootNode left it: type $%lx name $%08lx; at the first open after: type $%lx name $%08lx\n",
+                   "ROM mount: step %lu (0 none, 1 entered, 2 buffer, 3 board, 4 expansion, 5 done, 9 left button: skipped), %lu partition(s)\n",
                    (unsigned long)st.cmds, (unsigned long)st.isr_calls, (unsigned long)st.isr_ours,
                    (unsigned long)st.bsy_spins, (unsigned long)st.waits, (unsigned long)st.bounced,
-                   (unsigned long)st.timeouts, (unsigned long)st.romstep, (unsigned long)st.rommounted,
-                   (unsigned long)st.romnode_addr, (unsigned long)st.romnode_type, (unsigned long)st.romnode_name,
-                   (unsigned long)st.open1_type, (unsigned long)st.open1_name);
+                   (unsigned long)st.timeouts, (unsigned long)st.romstep, (unsigned long)st.rommounted);
         if (io->io_Actual >= OLDSIZE)
-            printf("ROM scan: %lu node(s); first: dn_Startup $%08lx device BSTR starts $%08lx; "
-                   "file system(s) loaded from RDBs: %lu\n"
+            printf("file system(s) loaded from RDBs: %lu\n"
                    "fast path: %lu finished in the ISR, %lu handed to the task\n",
-                   (unsigned long)st.scan_nodes, (unsigned long)st.scan_startup, (unsigned long)st.scan_dev,
                    (unsigned long)st.romfs, (unsigned long)st.fast, (unsigned long)st.fast_fb);
         if (io->io_Actual == sizeof(st)) {
             if (st.fast_fb)
