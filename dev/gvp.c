@@ -179,6 +179,12 @@ struct GVStats {
     ULONG romfs;            /* file systems loaded from RDBs at ROM boot */
     ULONG fast;             /* reads/writes finished on the fast path (started in the caller, ended in the ISR) */
     ULONG fast_fb;          /* ... handed to the task instead (an error, a time-out) */
+    /* the last of each, for a failure on the real board: */
+    ULONG fb_csr;           /* fast path handed back: its CSR | the chip's phase << 8 | status << 16 */
+    ULONG fails;            /* run_cmd's failures (the chip reset) */
+    ULONG fail_csr;         /* the last: CSR | phase << 8 | resumes << 16 | drained KB << 24 */
+    ULONG fail_cdb0, fail_cdb1; /* its CDB bytes 0-3, 4-7 */
+    ULONG fail_len, fail_got, fail_data;
 };
 static struct BootNode *rom_bn;
 static struct GVStats stats;
@@ -365,7 +371,11 @@ static void fast_finish(UBYTE csr)
     else if ((csr & 0xfe) == CSR_PARITY)        /* the task drops the target to asynchronous first */
         syncwant[((struct GVUnit *)io->io_Unit)->id] = 3;
     fast_io = NULL;
-    if (st != 0 || got > fast_len) { fast_fallback(io); return; }
+    if (st != 0 || got > fast_len) {
+        stats.fb_csr = csr | (ULONG)wd_r(WD_PHASE) << 8 | (ULONG)(UBYTE)st << 16;
+        fast_fallback(io);
+        return;
+    }
     dma_stop();
     if (!fast_out && caches) CacheClearU();
     if (fast_sc) {                          /* as scsicmd() reports a clean command */
@@ -679,6 +689,14 @@ static int run_cmd(int id, int lun, const UBYTE *cdb, int cdblen,
         }
         /* a time-out or an answer we can't go on from: the chip lets go */
         DBG({ dbg_s("  csr "); dbg_x(csr, 2); dbg_s("\r\n"); });
+        stats.fails++;
+        stats.fail_csr = csr | (ULONG)wd_r(WD_PHASE) << 8 | (ULONG)(resumes & 0xff) << 16 | (drained >> 10) << 24;
+        stats.fail_cdb0 = (ULONG)cdb[0] << 24 | (ULONG)cdb[1] << 16 | (ULONG)cdb[2] << 8 | cdb[3];
+        stats.fail_cdb1 = cdblen > 4 ? (ULONG)cdb[4] << 24 | (ULONG)cdb[5] << 16 |
+                          (cdblen > 6 ? (ULONG)cdb[6] << 8 | cdb[7] : 0) : 0;
+        stats.fail_len = len;
+        stats.fail_got = len - wd_tc();
+        stats.fail_data = (ULONG)data;
         if (csr == CSR_NONE) { Disable(); wd_w(WD_COMMAND, CMD_WD_ABORT); Enable(); wait_int(1); }
         wd_reset();
         break;

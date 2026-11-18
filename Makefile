@@ -4,7 +4,7 @@ CC      = m68k-amigaos-gcc
 CFLAGS  = -m68000 -Os -noixemul -Wall -Wno-pointer-sign -fomit-frame-pointer $(if $(DEBUG),-DGVDEBUG)
 OUT     = out
 
-all: $(OUT)/gvpscsi.device $(OUT)/gvbench $(OUT)/gvstat $(OUT)/resmods $(OUT)/segtest $(OUT)/gvpscsi.rom $(OUT)/rdbseg $(OUT)/gvsync $(OUT)/gvdiag $(OUT)/gvscan
+all: $(OUT)/gvpscsi.device $(OUT)/gvbench $(OUT)/gvstat $(OUT)/resmods $(OUT)/segtest $(OUT)/gvpscsi.rom $(OUT)/rdbseg $(OUT)/gvsync $(OUT)/gvdiag $(OUT)/gvscan $(OUT)/gvds
 
 # 68000: the A530 is an A500 board, the HC+8 sits in 68000 A2000s too
 $(OUT)/gvpscsi.device: dev/start.S dev/gvp.c dev/rdbmountcore.h dev/cdfs.h
@@ -56,5 +56,9 @@ $(OUT)/segtest: tools/segtest.c dev/rdbmountcore.h
 
 # test aid: a drive's RDB as the ROM would read it, its file systems loaded both ways
 $(OUT)/rdbseg: tools/rdbseg.c dev/rdbmountcore.h
+	@mkdir -p $(OUT)
+	$(CC) -m68000 -Os -noixemul -Wall -Wno-pointer-sign -s -o $@ $<
+
+$(OUT)/gvds: tools/gvds.c
 	@mkdir -p $(OUT)
 	$(CC) -m68000 -Os -noixemul -Wall -Wno-pointer-sign -s -o $@ $<
