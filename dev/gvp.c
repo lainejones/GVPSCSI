@@ -114,7 +114,8 @@ static volatile UBYTE *gb;          /* the board's base */
 #define CSR_DONE        0x16        /* select-and-transfer completed */
 #define CSR_MSGIN_ACK   0x20        /* a message byte in, ACK still asserted */
 #define CSR_TIMEOUT     0x42        /* nobody answered the selection */
-#define CSR_PARITY      0x43        /* a parity error in (0x44: with ATN asserted) */
+#define CSR_PARITY      0x43        /* a parity error in */
+#define CSR_PARITY_ATN  0x44        /* ... with ATN asserted */
 #define CSR_UNEXP_DOUT  0x48        /* the target wants data out we don't have */
 #define CSR_UNEXP_DIN   0x49        /* the target has more data in than asked for */
 #define CSR_UNEXP_STAT  0x4b        /* the target went to status early (short transfer) */
@@ -185,6 +186,8 @@ struct GVStats {
     ULONG fail_csr;         /* the last: CSR | phase << 8 | resumes << 16 | drained KB << 24 */
     ULONG fail_cdb0, fail_cdb1; /* its CDB bytes 0-3, 4-7 */
     ULONG fail_len, fail_got, fail_data;
+    ULONG parity;           /* parity errors in (CSR $43/$44) */
+    ULONG aborts;           /* ABORT messages to a target left in MESSAGE OUT */
 };
 static struct BootNode *rom_bn;
 static struct GVStats stats;
@@ -204,6 +207,8 @@ static struct Interrupt isr;
 static struct timerequest *tmo;     /* the task's time-out timer */
 static ULONG intmask, tmomask;
 static volatile UBYTE irq_csr, irq_new;
+static UBYTE fb_last = CSR_NONE;      /* the CSR of the fast path's last hand-back, for fast_release */
+static void fast_release(void);
 static UWORD cntr_on;               /* CNTR while idle: interrupts on */
 static volatile UWORD cntr_cur;     /* CNTR as it is now (the direction during a DMA) */
 static ULONG ticks;                 /* POLL_SECS periods since the task started */
@@ -368,11 +373,12 @@ static void fast_finish(UBYTE csr)
     ULONG got = fast_len - wd_tc();
     int st = -1;
     if (csr == CSR_DONE) st = wd_r(WD_TARGET_LUN);
-    else if ((csr & 0xfe) == CSR_PARITY)        /* the task drops the target to asynchronous first */
-        syncwant[((struct GVUnit *)io->io_Unit)->id] = 3;
+    else if ((csr == CSR_PARITY || csr == CSR_PARITY_ATN) && syncreg[((struct GVUnit *)io->io_Unit)->id])
+        syncwant[((struct GVUnit *)io->io_Unit)->id] = 3;   /* the task drops the target to asynchronous first */
     fast_io = NULL;
     if (st != 0 || got > fast_len) {
         stats.fb_csr = csr | (ULONG)wd_r(WD_PHASE) << 8 | (ULONG)(UBYTE)st << 16;
+        fb_last = csr;
         fast_fallback(io);
         return;
     }
@@ -615,7 +621,39 @@ static void chip_take(void)
         Enable();
         if (task) task_wait(); else spin(100);
     }
-    if (need_reset) { need_reset = 0; wd_reset(); }
+    if (need_reset) { need_reset = 0; fast_release(); wd_reset(); }
+}
+
+static UBYTE msg_out(const UBYTE *m, int n);
+
+/* the chip's status says the target is in MESSAGE OUT: after a transfer
+ * ($1E), unexpectedly ($4E) or asking for service ($8E) */
+static int msgout_phase(UBYTE csr)
+{
+    return csr != CSR_NONE && (csr & 0x0f) == 0x0e &&
+           ((csr & 0xf0) == 0x10 || (csr & 0xf0) == 0x40 || (csr & 0xf0) == 0x80);
+}
+
+/* ABORT to the target in MESSAGE OUT: it drops the command and goes bus free */
+static void abort_target(void)
+{
+    static const UBYTE m = 0x06;
+    stats.aborts++;
+    wd_w(WD_CONTROL, CTL_EDI);                      /* the message byte by hand, no DMA */
+    msg_out(&m, 1);
+}
+
+/* the fast path's request failed in the ISR: before the chip is reset, a
+ * target left in MESSAGE OUT (a parity error raised ATN) gets its ABORT */
+static void fast_release(void)
+{
+    UBYTE csr = fb_last;
+    fb_last = CSR_NONE;
+    if (csr == CSR_PARITY || csr == CSR_PARITY_ATN) {
+        stats.parity++;
+        csr = wait_int(1);                          /* the target's next phase */
+    }
+    if (msgout_phase(csr)) abort_target();
 }
 
 /* Returns the status byte, GV_NOTARGET, GV_PHASE or GV_NOMEM. *actual = the
@@ -666,7 +704,22 @@ static int run_cmd(int id, int lun, const UBYTE *cdb, int cdblen,
         }
         if (csr == CSR_DONE) { st = wd_r(WD_TARGET_LUN); break; }
         if (csr == CSR_TIMEOUT) { st = GV_NOTARGET; break; }
-        if ((csr & 0xfe) == CSR_PARITY) { st = GV_PARITY; got = 0; }   /* the chip lets go below */
+        if (csr == CSR_PARITY || csr == CSR_PARITY_ATN) {
+            /* a parity error in: the chip has raised ATN, so the target goes
+             * to MESSAGE OUT once it can - and waits there for a message */
+            st = GV_PARITY; got = 0;
+            stats.parity++;
+            if (dma_on) { dma_stop(); dma_on = 0; }
+            csr = wait_int(1);
+        }
+        if (msgout_phase(csr)) {
+            /* the target in MESSAGE OUT (our ATN): ABORT lets it off the bus.
+             * A chip reset alone left a BlueSCSI there until its watchdog
+             * reset the bus, and the next commands failed meanwhile */
+            if (dma_on) { dma_stop(); dma_on = 0; }
+            abort_target();
+            if (st != GV_PARITY) st = GV_PHASE;
+        }
         if ((csr == CSR_UNEXP_STAT || csr == CSR_SRV_STAT) && ++resumes < 8) {
             csr = sat(0x46) ? wait_int(budget(cdb[0])) : CSR_NONE;
             continue;
@@ -864,7 +917,7 @@ static void sync_drop(struct GVUnit *un, UBYTE why)
 
 /* a command to a unit: with its target's transfer agreement, made again
  * after the target was reset. When a synchronous transfer goes wrong (a
- * parity error in, which the chip checks only for synchronous targets, or
+ * parity error in, or
  * the conversation broke) the target goes back to asynchronous and the
  * command is sent once more - not to a tape, where that would skip data */
 static int unit_cmd(struct GVUnit *un, const UBYTE *cdb, int cdblen, UBYTE *data, ULONG len, int out,
@@ -877,7 +930,8 @@ static int unit_cmd(struct GVUnit *un, const UBYTE *cdb, int cdblen, UBYTE *data
     if ((st == GV_PHASE || st == GV_PARITY) && syncreg[id]) {
         sync_drop(un, st == GV_PARITY ? 5 : 6);
         if (un->devtype != 1) st = run_cmd(id, un->lun, cdb, cdblen, data, len, out, actual);
-    }
+    } else if (st == GV_PARITY && un->devtype != 1)
+        st = run_cmd(id, un->lun, cdb, cdblen, data, len, out, actual);    /* once more: it may have been noise */
     return st == GV_PARITY ? GV_PHASE : st;
 }
 
