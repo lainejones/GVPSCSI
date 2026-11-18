@@ -84,7 +84,7 @@ static volatile UBYTE *gb;          /* the board's base */
 #define WD_COMMAND      0x18
 #define WD_DATA         0x19
 
-#define DID_DPD         0x40        /* WD_DEST_ID: data phase direction in (Transfer Info) */
+#define DID_DPD         0x40        /* WD_DEST_ID: data phase direction in (select-and-transfer, Transfer Info) */
 
 #define CMD_WD_RESET    0x00
 #define CMD_WD_ABORT    0x01
@@ -639,7 +639,10 @@ static int run_cmd(int id, int lun, const UBYTE *cdb, int cdblen,
      * short CDB from a program is padded with zeros, not the last command's bytes */
     for (i = 0; i < 12; i++) wd_w(WD_CDB1 + i, i < cdblen ? cdb[i] : 0);
     wd_w(WD_TARGET_LUN, (UBYTE)lun);
-    wd_w(WD_DEST_ID, (UBYTE)id);
+    /* the direction: a real WD33C93A stops a select-and-transfer whose data
+     * phase goes the other way (CSR $49 before a byte has moved, the
+     * target left holding REQ); WinUAE doesn't check it */
+    wd_w(WD_DEST_ID, (UBYTE)(len && !out ? id | DID_DPD : id));
     wd_w(WD_SYNC, syncreg[id]);
     wd_w(WD_CONTROL, (len ? CTL_DMA | CTL_EDI : CTL_EDI) | (syncreg[id] ? CTL_HSP : 0));
     set_tc(len);
@@ -1611,7 +1614,7 @@ go:
     wd_w(WD_OWN_ID, 10);
     for (i = 0; i < 12; i++) wd_w(WD_CDB1 + i, i < 10 ? cdb[i] : 0);
     wd_w(WD_TARGET_LUN, un->lun);
-    wd_w(WD_DEST_ID, un->id);
+    wd_w(WD_DEST_ID, out ? un->id : un->id | DID_DPD);
     wd_w(WD_SYNC, syncreg[un->id]);
     wd_w(WD_CONTROL, CTL_DMA | CTL_EDI | (syncreg[un->id] ? CTL_HSP : 0));
     set_tc(len);
