@@ -668,6 +668,7 @@ static int status_by_hand(void)
         if (asr & ASR_INT) break;
     }
     (void)wd_r(WD_STATUS);                          /* the transfer's interrupt, ours */
+    spin(8);                                        /* 7 us before the next command (the WD33C93A's rule, as Linux waits) */
     irq_new = 0;
     Enable();
     stats.handst++;

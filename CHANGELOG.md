@@ -1,5 +1,13 @@
 # Changes
 
+## 1.0b7 (18.11.2026)
+
+- After a short transfer's status byte is read by hand, the driver waits the
+  7 us the WD33C93A asks for before the next command. Without it, once in
+  about 100,000 short transfers the chip did not take the target's final
+  message: 10 s of nothing, then a chip reset (seen on a real A530 with a
+  BlueSCSI's DaynaPORT).
+
 ## 1.0b6 (18.11.2026)
 
 - The counters that recorded the boot node for gvstat (debugging from the
