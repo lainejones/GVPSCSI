@@ -40,13 +40,13 @@ int main(void)
         UBYTE rd[10] = { 0x28, 0, 0, 0, 0, (UBYTE)i, 0, 0, 8, 0 };
         ULONG a; UBYTE s; int e;
         e = cmd(io, inq, 6, buf, 255, &a, &s);
-        if (i < 2 || e || s) printf("INQUIRY 255: err %d status %d got %lu\n", e, s, a);
+        if (i < 2 || e || s) printf("INQUIRY 255: err %d status %d got %lu\n", e, s, (unsigned long)a);
         if (e || s || a < 36) bad++;
         e = cmd(io, ms, 6, buf, 255, &a, &s);
-        if (i < 2 || e || s) printf("MODE SENSE 255: err %d status %d got %lu\n", e, s, a);
+        if (i < 2 || e || s) printf("MODE SENSE 255: err %d status %d got %lu\n", e, s, (unsigned long)a);
         if (e || s) bad++;
         e = cmd(io, rd, 10, buf, 4096, &a, &s);
-        if (i < 2 || e || s || a != 4096) printf("READ(10) 8: err %d status %d got %lu\n", e, s, a);
+        if (i < 2 || e || s || a != 4096) printf("READ(10) 8: err %d status %d got %lu\n", e, s, (unsigned long)a);
         if (e || s || a != 4096) bad++;
     }
     printf("150 commands, %d bad\n", bad);
