@@ -188,6 +188,7 @@ struct GVStats {
     ULONG fail_len, fail_got, fail_data;
     ULONG parity;           /* parity errors in (CSR $43/$44) */
     ULONG aborts;           /* ABORT messages to a target left in MESSAGE OUT */
+    ULONG handst;           /* status bytes read by hand (short transfers) */
 };
 static struct BootNode *rom_bn;
 static struct GVStats stats;
@@ -630,8 +631,7 @@ static UBYTE msg_out(const UBYTE *m, int n);
  * ($1E), unexpectedly ($4E) or asking for service ($8E) */
 static int msgout_phase(UBYTE csr)
 {
-    return csr != CSR_NONE && (csr & 0x0f) == 0x0e &&
-           ((csr & 0xf0) == 0x10 || (csr & 0xf0) == 0x40 || (csr & 0xf0) == 0x80);
+    return (csr & 0x0f) == 0x0e;                    /* CSR_NONE ($FF) is not */
 }
 
 /* ABORT to the target in MESSAGE OUT: it drops the command and goes bus free */
@@ -643,12 +643,46 @@ static void abort_target(void)
     msg_out(&m, 1);
 }
 
+/* the target in STATUS before the transfer count ran out (a short
+ * transfer: a DaynaPORT's packet is shorter than the buffer asked for it):
+ * the status byte by hand, one byte of Transfer Info, as Linux's wd33c93
+ * does; the select-and-transfer then goes on from phase $50 (status
+ * received) for the COMMAND COMPLETE message. Resumed at $46 instead, a
+ * real WD33C93A only stops with $4B again (WinUAE takes it), and after
+ * the chip reset the target sat in STATUS: every command after it failed
+ * until the BlueSCSI gave up (PFS3's "Read 2 Error 170" with PrismNet
+ * running). The status byte, or -1. */
+static int status_by_hand(void)
+{
+    ULONG n = 70000;
+    int b = -1;
+    UBYTE asr;
+    wd_w(WD_CONTROL, CTL_EDI);                      /* polled: no DMA */
+    Disable();
+    wd_w(WD_COMMAND, CMD_XFER_INFO | CMD_SBT);
+    while (n--) {
+        asr = SASR;
+        if (asr & ASR_DBR) b = wd_r(WD_DATA);
+        if (asr & ASR_INT) break;
+    }
+    (void)wd_r(WD_STATUS);                          /* the transfer's interrupt, ours */
+    irq_new = 0;
+    Enable();
+    stats.handst++;
+    return b;
+}
+
 /* the fast path's request failed in the ISR: before the chip is reset, a
- * target left in MESSAGE OUT (a parity error raised ATN) gets its ABORT */
+ * target left in MESSAGE OUT (a parity error raised ATN) gets its ABORT,
+ * one left in STATUS gives its status byte and finishes */
 static void fast_release(void)
 {
     UBYTE csr = fb_last;
     fb_last = CSR_NONE;
+    if (csr == CSR_UNEXP_STAT || csr == CSR_SRV_STAT) {
+        if (status_by_hand() >= 0 && sat(0x50)) wait_int(1);
+        return;
+    }
     if (csr == CSR_PARITY || csr == CSR_PARITY_ATN) {
         stats.parity++;
         csr = wait_int(1);                          /* the target's next phase */
@@ -662,7 +696,7 @@ static int run_cmd(int id, int lun, const UBYTE *cdb, int cdblen,
                    UBYTE *data, ULONG len, int out, ULONG *actual)
 {
     UBYTE *dma = data, csr;
-    int st = GV_PHASE, own = 0, i, have = 0, dma_on = 0, resumes = 0;
+    int st = GV_PHASE, own = 0, i, have = 0, dma_on = 0, resumes = 0, hand_st = -1;
     ULONG drained = 0, got = 0, plen;
 
     *actual = 0;
@@ -702,7 +736,7 @@ static int run_cmd(int id, int lun, const UBYTE *cdb, int cdblen,
             if (got > len) got = 0;                     /* a count the chip can't have: nothing is copied */
             have = 1;
         }
-        if (csr == CSR_DONE) { st = wd_r(WD_TARGET_LUN); break; }
+        if (csr == CSR_DONE) { st = hand_st >= 0 ? hand_st : wd_r(WD_TARGET_LUN); break; }
         if (csr == CSR_TIMEOUT) { st = GV_NOTARGET; break; }
         if (csr == CSR_PARITY || csr == CSR_PARITY_ATN) {
             /* a parity error in: the chip has raised ATN, so the target goes
@@ -721,7 +755,9 @@ static int run_cmd(int id, int lun, const UBYTE *cdb, int cdblen,
             if (st != GV_PARITY) st = GV_PHASE;
         }
         if ((csr == CSR_UNEXP_STAT || csr == CSR_SRV_STAT) && ++resumes < 8) {
-            csr = sat(0x46) ? wait_int(budget(cdb[0])) : CSR_NONE;
+            if (dma_on) { dma_stop(); dma_on = 0; }
+            hand_st = status_by_hand();
+            csr = sat(hand_st >= 0 ? 0x50 : 0x46) ? wait_int(budget(cdb[0])) : CSR_NONE;
             continue;
         }
         if ((csr == CSR_UNEXP_DIN || csr == CSR_SRV_DIN) && drained < 65536) {
@@ -744,9 +780,7 @@ static int run_cmd(int id, int lun, const UBYTE *cdb, int cdblen,
         DBG({ dbg_s("  csr "); dbg_x(csr, 2); dbg_s("\r\n"); });
         stats.fails++;
         stats.fail_csr = csr | (ULONG)wd_r(WD_PHASE) << 8 | (ULONG)(resumes & 0xff) << 16 | (drained >> 10) << 24;
-        stats.fail_cdb0 = (ULONG)cdb[0] << 24 | (ULONG)cdb[1] << 16 | (ULONG)cdb[2] << 8 | cdb[3];
-        stats.fail_cdb1 = cdblen > 4 ? (ULONG)cdb[4] << 24 | (ULONG)cdb[5] << 16 |
-                          (cdblen > 6 ? (ULONG)cdb[6] << 8 | cdb[7] : 0) : 0;
+        for (i = 0; i < 8; i++) ((UBYTE *)&stats.fail_cdb0)[i] = i < cdblen ? cdb[i] : 0;   /* and fail_cdb1 */
         stats.fail_len = len;
         stats.fail_got = len - wd_tc();
         stats.fail_data = (ULONG)data;

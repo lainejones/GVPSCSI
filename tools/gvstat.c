@@ -16,7 +16,7 @@ static const char ver[] __attribute__((used)) = "$VER: gvstat 1.3 (17.11.2026) G
 struct GVStats { ULONG cmds, isr_calls, isr_ours, bsy_spins, waits, bounced, timeouts, romstep, rommounted,
                  romnode_type, romnode_name, romnode_addr, open1_type, open1_name, scan_nodes, scan_startup, scan_dev,
                  romfs, fast, fast_fb,
-                 fb_csr, fails, fail_csr, fail_cdb0, fail_cdb1, fail_len, fail_got, fail_data, parity, aborts; };
+                 fb_csr, fails, fail_csr, fail_cdb0, fail_cdb1, fail_len, fail_got, fail_data, parity, aborts, handst; };
 #define OLDSIZE (20 * 4)
 
 int main(void)
@@ -57,8 +57,8 @@ int main(void)
                 printf("fast path, last handed back: CSR $%02lx phase $%02lx status $%02lx\n",
                        (unsigned long)(st.fb_csr & 0xff), (unsigned long)((st.fb_csr >> 8) & 0xff),
                        (unsigned long)((st.fb_csr >> 16) & 0xff));
-            printf("failed commands (chip reset): %lu  parity errors %lu  ABORTs sent %lu\n",
-                   (unsigned long)st.fails, (unsigned long)st.parity, (unsigned long)st.aborts);
+            printf("failed commands (chip reset): %lu  parity errors %lu  ABORTs sent %lu  status by hand %lu\n",
+                   (unsigned long)st.fails, (unsigned long)st.parity, (unsigned long)st.aborts, (unsigned long)st.handst);
             if (st.fails)
                 printf("  last: CSR $%02lx phase $%02lx resumes %lu drained %lu KB; CDB %08lx %08lx;"
                        " length %lu, moved %lu, buffer $%08lx\n",

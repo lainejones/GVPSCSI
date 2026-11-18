@@ -25,7 +25,7 @@ static const char ver[] __attribute__((used)) = "$VER: gvds 1.1 (17.11.2026) GVP
 struct GVStats { ULONG cmds, isr_calls, isr_ours, bsy_spins, waits, bounced, timeouts, romstep, rommounted,
                  romnode_type, romnode_name, romnode_addr, open1_type, open1_name, scan_nodes, scan_startup, scan_dev,
                  romfs, fast, fast_fb,
-                 fb_csr, fails, fail_csr, fail_cdb0, fail_cdb1, fail_len, fail_got, fail_data, parity, aborts; };
+                 fb_csr, fails, fail_csr, fail_cdb0, fail_cdb1, fail_len, fail_got, fail_data, parity, aborts, handst; };
 
 static STRPTR logname;
 static struct IOStdReq *io;
@@ -56,7 +56,7 @@ static void drvstat(void)
     if (DoIO((struct IORequest *)io) || io->io_Actual != sizeof(st)) { out("    (driver has no failure record)\n"); return; }
     out("    driver: cmds %lu fast %lu, handed back %lu", st.cmds, st.fast, st.fast_fb);
     if (st.fast_fb) out(" (CSR $%02lx phase $%02lx status $%02lx)", st.fb_csr & 0xff, (st.fb_csr >> 8) & 0xff, (st.fb_csr >> 16) & 0xff);
-    out(", timeouts %lu, failed %lu, parity %lu, ABORTs %lu\n", st.timeouts, st.fails, st.parity, st.aborts);
+    out(", timeouts %lu, failed %lu, parity %lu, ABORTs %lu, status by hand %lu\n", st.timeouts, st.fails, st.parity, st.aborts, st.handst);
     if (st.fails)
         out("    last failure: CSR $%02lx phase $%02lx resumes %lu drained %luK, CDB %08lx %08lx, len %lu moved %lu buf $%08lx\n",
             st.fail_csr & 0xff, (st.fail_csr >> 8) & 0xff, (st.fail_csr >> 16) & 0xff, st.fail_csr >> 24,
