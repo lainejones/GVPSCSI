@@ -4,12 +4,13 @@ A new driver and boot ROM for GVP's Series II SCSI controllers: the A530 (A500
 side-car), the A2000 HC+8, and the SCSI part of the G-Force and Combo
 accelerators. It replaces GVP's `gvpscsi.device` 4.15 and its EPROM.
 
-**Status: beta (1.0b8).** Driver and ROM boot are tested in WinUAE (A500 + A530,
+**Status: beta (1.0b9).** Driver and ROM boot are tested in WinUAE (A500 + A530,
 Kickstart/OS 3.2.3, FFS and PFS3) and, since 1.0b5, from an EPROM in a real A530
 on an A500 with a BlueSCSI v2: it boots OS 3.2 from PFS3 partitions with a
 DaynaPORT network adapter on the same bus, and reads 64 KB requests at about
-1.5 MB/s where GVP's 4.15 does 1.4. Still untested on the real board: booting from
-CD, synchronous transfers, other SCSI devices.
+1.5 MB/s where GVP's 4.15 does 1.4, and it has booted from a CD image with its
+built-in CD file system. Still untested on the real board: a real CD-ROM drive
+and disc changes, synchronous transfers, other SCSI devices.
 
 ## What it does
 
@@ -37,7 +38,8 @@ CD, synchronous transfers, other SCSI devices.
   PFS3 boot partition works without a file system in Kickstart. A drive
   that is still spinning up is started and waited for (about 10 s). An RDB
   with "last disk" set ends the scan, so empty ids after it cost no time.
-  Holding the left mouse button at power-on skips the mount for that boot.
+  Holding the left mouse button alone at power-on skips the mount for that
+  boot; with both buttons (Kickstart's boot menu) the drives are mounted.
 
 Unit number = SCSI ID + 10 x LUN (ID 0-6, LUN 0-7).
 
@@ -91,19 +93,28 @@ HDToolBox ("Add/Update file systems", DosType 0x43443031) or with
 `tools/rdbfs.py IMAGE.hdf CDFileSystem 0x43443031`. No partition needs to
 use it.
 
-`CD0` gets boot priority -1, just below a hard disk partition's usual 0: with
-a bootable partition the machine boots from the hard disk as before, and
-the CD boots when there is none (a blank disk: the install case) or when it
-is picked in Kickstart's boot menu (both mouse buttons at power-on). Other
-discs, and drives without a disc, get no `CD0` from the ROM and are left to
-`DEVS:DOSDrivers/CD0`. CD-ROM drives are looked for at every id, also
-after a "last disk".
+The ROM offers the CD in two cases only, so that it does not get in the way
+of a system that mounts its own `CD0`:
+
+- **No partition was found** on any hard disk (a blank machine: the install
+  case). `CD0` is then the only thing to boot from, and the machine boots it.
+- **Both mouse buttons are held at power-on**, which is how Kickstart's boot
+  menu is called up. `CD0` is in its list of boot devices (boot priority -1,
+  just below a hard disk partition's usual 0).
+
+With partitions and no buttons the ROM leaves the drive alone and the
+system's own `DEVS:DOSDrivers/CD0` mounts it as usual. (Up to 1.0b8 the ROM
+always made `CD0` for a bootable disc, and OS 3.2's Mount then complained
+that `CD0:` was already mounted.) CD-ROM drives are looked for at every id,
+also after a "last disk". If the boot menu is used and a hard disk is
+booted after all, that complaint can still appear for that one boot.
 
 Tested in WinUAE: with CDFileSystem 47.26 from an RDB (configs `GVP
 cdmount`, `GVP cdboot`) and with the built-in file system (`GVP cdfs`: a
 real 280 MB disc listed, files copied and compared, discs swapped with
-WinUAE's `uae-configuration cdimage0 ...`; `GVP cdfsboot`: boots an image
-from `tools/mkiso.py`). Not yet with a real drive or the OS 3.2 CD.
+WinUAE's `uae-configuration cdimage0 ...`; `GVP cdonly`: boots an image
+from `tools/mkiso.py`). On a real A530 the same image booted from a
+BlueSCSI's CD drive (1.0b8). Not yet with a real drive or the OS 3.2 CD.
 
 ## The pace of asynchronous transfers
 

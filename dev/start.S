@@ -33,12 +33,13 @@ _gv_devname:
     .byte   0
     .even
 
+| one string for both: "$VER: " in front of the id string (version finds
+| it; the ROM has no room for a second copy and a comment)
+    .ascii  "$VER: "
     .globl  _gv_idstring
 _gv_idstring:
-    .ascii  "gvpscsi.device 1.0b8 (18.11.2026)"
+    .ascii  "gvpscsi.device 1.0b9 (18.11.2026)"
     .byte   13,10,0
-    .ascii  "$VER: gvpscsi.device 1.0b8 (18.11.2026) GVP Series II SCSI driver"
-    .byte   0
     .even
 
 | d0/a0 = segment list, a6 = ExecBase

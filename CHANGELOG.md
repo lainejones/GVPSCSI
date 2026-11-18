@@ -1,5 +1,17 @@
 # Changes
 
+## 1.0b9 (18.11.2026)
+
+- The left mouse button skips the ROM's mount only when it is held alone.
+  With both buttons (Kickstart's boot menu) the drives are mounted, so the
+  menu has something to list.
+- A bootable CD gets its `CD0` from the ROM only when no hard disk partition
+  was found, or for the boot menu. Before, a bootable disc left in the drive
+  made OS 3.2's Mount report "Device 'CD0:' is already mounted" on every
+  boot from the hard disk.
+- The first boot from a CD on a real A530 (1.0b8, BlueSCSI v2, built-in CD
+  file system).
+
 ## 1.0b8 (18.11.2026)
 
 - A unit the driver knows that does not answer its selection is asked again

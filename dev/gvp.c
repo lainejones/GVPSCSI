@@ -1892,14 +1892,20 @@ static void rom_cd(struct ExpansionBase *ExpansionBase, struct GVUnit *un, int n
 static void gv_rommount(struct ConfigDev *cd)
 {
     struct ExpansionBase *ExpansionBase;
-    int id, last = 0, cds = 0, ncd = 0;
+    int id, last = 0, cds = 0, ncd = 0, rmb;
     /* called for every Series II board with this ROM (rom/diag.S): the first
      * one whose chip answers is mounted, the rest find that done */
     if (board_ready) return;
-    /* the left mouse button held at power-on (CIA-A PRA bit 6, low): not
-     * this time. Nothing is mounted and the board is left alone; the device
-     * is there, so the drives can still be mounted by hand afterwards */
-    if (!(*(volatile UBYTE *)0xBFE001UL & 0x40)) { stats.romstep = 9; return; }
+    /* the left mouse button alone held at power-on (CIA-A PRA bit 6, low):
+     * not this time. Nothing is mounted and the board is left alone; the
+     * device is there, so the drives can still be mounted by hand
+     * afterwards. With the right button too (POTGO's pins driven high,
+     * then POTINP bit 10 low) it is Kickstart's boot menu that is wanted,
+     * and that needs the drives. */
+    *(volatile UWORD *)0xDFF034UL = 0xff00;
+    spin(250);
+    rmb = !(*(volatile UWORD *)0xDFF016UL & 0x0400);
+    if (!(*(volatile UBYTE *)0xBFE001UL & 0x40) && !rmb) { stats.romstep = 9; return; }
     romboot = 1;
     stats.romstep = 1;
     if (!bounce) bounce = AllocMem(BOUNCE_ALLOC, MEMF_24BITDMA | MEMF_PUBLIC);
@@ -1926,9 +1932,13 @@ static void gv_rommount(struct ConfigDev *cd)
             if (r > 0) stats.rommounted += r;
             if (rom_rdbflags & 5) last = 1;
         }
-        /* the CD-ROM drives, once every RDB's file systems are loaded */
+        /* the CD-ROM drives, once every RDB's file systems are loaded: when
+         * no partition was found (a blank machine: the install case), or
+         * for the boot menu. With partitions and no button the system on
+         * the disk mounts its own CD0, and ours would be in its way
+         * (Mount: "Device 'CD0:' is already mounted") */
         for (id = 0; id <= 6; id++)
-            if (cds & (1 << id)) rom_cd(ExpansionBase, units[id], ncd++);
+            if ((cds & (1 << id)) && (rmb || !stats.rommounted)) rom_cd(ExpansionBase, units[id], ncd++);
         stats.romstep = 5;
         /* 3.2's AddBootNode leaves the node with ln_Type 0, ADNF_STARTPROC
          * in bn_Flags and the partition's name in ln_Name, and strap passes
