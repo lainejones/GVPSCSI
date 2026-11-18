@@ -224,6 +224,9 @@ static UBYTE noboard;               /* no board: don't look again */
 static UBYTE board_ready;           /* the board found and its chip reset */
 static UBYTE romboot;               /* the ROM's mount at boot: no task, polled I/O */
 /* synchronous transfers, per SCSI id: off unless asked for (GV_SYNC, tools/gvsync) */
+static UBYTE asynctp[8];            /* WD_SYNC while asynchronous: ASYNC_TP for a disk, 0 (the chip's
+                                     * slowest) for anything else - a BlueSCSI's DaynaPORT lost its
+                                     * network at the faster pace */
 static UBYTE syncreg[7];            /* the WD's sync register for that target, 0 = asynchronous */
 static UBYTE syncwant[7];           /* 1 = wanted, 2 = wanted and to be agreed again (a reset) */
 static UBYTE syncper[7], syncoff[7];    /* what the target agreed to */
@@ -730,7 +733,7 @@ static int run_cmd(int id, int lun, const UBYTE *cdb, int cdblen,
      * phase goes the other way (CSR $49 before a byte has moved, the
      * target left holding REQ); WinUAE doesn't check it */
     wd_w(WD_DEST_ID, (UBYTE)(len && !out ? id | DID_DPD : id));
-    wd_w(WD_SYNC, syncreg[id] ? syncreg[id] : ASYNC_TP);
+    wd_w(WD_SYNC, syncreg[id] ? syncreg[id] : asynctp[id]);
     wd_w(WD_CONTROL, (len ? CTL_DMA | CTL_EDI : CTL_EDI) | (syncreg[id] ? CTL_HSP : 0));
     set_tc(len);
     Enable();
@@ -1024,6 +1027,7 @@ static int unit_probe(struct GVUnit *un)
      * 10 s, and leaves the bus slow for seconds after: 30-40 s of boot on
      * the real A500. The unit is there for HD_SCSICMD all the same. */
     if (!dev_is_disk(un->devtype)) return 1;
+    asynctp[un->id] = ASYNC_TP;
     /* write protection: bit 7 of byte 2 of the MODE SENSE(6) header (page
      * $3F, or page 0 for a drive that refuses "all pages"); a CD-ROM always */
     un->wp = un->devtype == 5;
@@ -1738,7 +1742,7 @@ go:
     for (i = 0; i < 12; i++) wd_w(WD_CDB1 + i, i < 10 ? cdb[i] : 0);
     wd_w(WD_TARGET_LUN, un->lun);
     wd_w(WD_DEST_ID, out ? un->id : un->id | DID_DPD);
-    wd_w(WD_SYNC, syncreg[un->id] ? syncreg[un->id] : ASYNC_TP);
+    wd_w(WD_SYNC, syncreg[un->id] ? syncreg[un->id] : asynctp[un->id]);
     wd_w(WD_CONTROL, CTL_DMA | CTL_EDI | (syncreg[un->id] ? CTL_HSP : 0));
     set_tc(len);
     stats.cmds++;
