@@ -158,9 +158,11 @@ struct GVUnit {
 
 /* private commands to the driver task */
 #define GV_PROBE    0x7fe0          /* io_Offset = unit number; io_Data <- the unit or NULL */
-#define GV_SYNC     0x7fe1          /* io_Length 1 = synchronous, 0 = asynchronous, 2 = ask;
+#define GV_SYNC     0x7fe1          /* io_Length 1 = synchronous, 0 = asynchronous, 2 = ask,
+                                     * 3 / 4 = the slow / fast asynchronous pace (asynctp);
                                      * io_Actual <- the WD sync register | period << 8 (4 ns
-                                     * units) | offset << 16 | 1 << 24 when sync is wanted */
+                                     * units) | offset << 16 | 1 << 24 when sync is wanted |
+                                     * 1 << 25 the fast pace | 1 << 26 (this driver has the pace) */
 #define GV_STATS    0x7ff0          /* io_Data/io_Length: a GVStats to fill; the counters start over */
 
 /* what the driver did since the last GV_STATS (tools/gvstat) */
@@ -216,9 +218,9 @@ static UBYTE noboard;               /* no board: don't look again */
 static UBYTE board_ready;           /* the board found and its chip reset */
 static UBYTE romboot;               /* the ROM's mount at boot: no task, polled I/O */
 /* synchronous transfers, per SCSI id: off unless asked for (GV_SYNC, tools/gvsync) */
-static UBYTE asynctp[8];            /* WD_SYNC while asynchronous: ASYNC_TP for a disk, 0 (the chip's
-                                     * slowest) for anything else - a BlueSCSI's DaynaPORT lost its
-                                     * network at the faster pace */
+static UBYTE asynctp[8];            /* WD_SYNC while asynchronous, per id: ASYNC_TP for a disk, 0 (the
+                                     * chip's slowest) for anything else, which the faster pace was
+                                     * never measured with; gvsync SLOW / FAST changes it */
 static UBYTE syncreg[7];            /* the WD's sync register for that target, 0 = asynchronous */
 static UBYTE syncwant[7];           /* 1 = wanted, 2 = wanted and to be agreed again (a reset) */
 static UBYTE syncper[7], syncoff[7];    /* what the target agreed to */
@@ -1019,7 +1021,6 @@ static int unit_probe(struct GVUnit *un)
      * 10 s, and leaves the bus slow for seconds after: 30-40 s of boot on
      * the real A500. The unit is there for HD_SCSICMD all the same. */
     if (!dev_is_disk(un->devtype)) return 1;
-    asynctp[un->id] = ASYNC_TP;
     /* write protection: bit 7 of byte 2 of the MODE SENSE(6) header (page
      * $3F, or page 0 for a drive that refuses "all pages"); a CD-ROM always */
     un->wp = un->devtype == 5;
@@ -1277,8 +1278,10 @@ static void perform(struct IOStdReq *io)
     case GV_PROBE:          probe(io); break;
     case GV_SYNC:
         if (io->io_Length < 2) { syncwant[un->id] = (UBYTE)io->io_Length; sync_set(un, io->io_Length); }
+        else if (io->io_Length > 2) asynctp[un->id] = io->io_Length == 4 ? ASYNC_TP : 0;
         io->io_Actual = syncreg[un->id] | (ULONG)syncper[un->id] << 8 | (ULONG)syncoff[un->id] << 16 |
-                        (ULONG)(syncwant[un->id] != 0) << 24 | (ULONG)syncres[un->id] << 28;
+                        (ULONG)(syncwant[un->id] != 0) << 24 | (ULONG)(asynctp[un->id] != 0) << 25 | 1UL << 26 |
+                        (ULONG)syncres[un->id] << 28;
         break;
     case TD_CHANGESTATE:
         io->io_Actual = medium_in(un) ? 0 : 1;  /* 0 = a disk is in */
@@ -1428,6 +1431,7 @@ static void probe(struct IOStdReq *io)
         FreeMem(un, sizeof(*un));
         return;
     }
+    if (dev_is_disk(un->devtype)) asynctp[id] = ASYNC_TP;   /* here, not in unit_probe: a later probe keeps gvsync SLOW */
     units[unitnum] = un;
     io->io_Data = un;
 }

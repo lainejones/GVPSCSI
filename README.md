@@ -102,6 +102,27 @@ real 280 MB disc listed, files copied and compared, discs swapped with
 WinUAE's `uae-configuration cdimage0 ...`; `GVP cdfsboot`: boots an image
 from `tools/mkiso.py`). Not yet with a real drive or the OS 3.2 CD.
 
+## The pace of asynchronous transfers
+
+The WD33C93A paces every byte by a "transfer period", also for an
+asynchronous target. The driver runs disk-type devices (disks, CD-ROM and
+optical drives) at 4 chip cycles a byte, about twice the data rate of the
+chip's slowest setting (8 cycles), and leaves everything else (tapes,
+scanners, network adapters) at the slowest. On an A530 with a BlueSCSI v2
+that is 2.2 MB/s against 1.1 at the chip, as fast as GVP's 4.15.
+
+Asynchronous transfers carry no parity check, here or under 4.15. If a
+drive gives wrong data or odd errors, try it at the slow pace:
+
+```
+gvsync UNIT=1 SLOW
+gvsync UNIT=1 FAST
+gvsync UNIT=1
+```
+
+It lasts until the next reboot. The fast pace has been measured with a
+BlueSCSI v2 only.
+
 ## Synchronous transfers (experimental)
 
 Every target starts asynchronous, as GVP's 4.15 has it. `gvsync` asks one
@@ -154,7 +175,7 @@ WD33C93 (not A) a smaller offset may be needed.
 | `tools/gvdiag.c` | the chip and the DMA without the driver: INQUIRY and block 0 by programmed I/O and by DMA. For a board where nothing works |
 | `tools/romdump.c` | the board's ROM as the Amiga reads it, to a file, and how far its boot code got |
 | `tools/shortxfer.c` | commands that ask for more than the target sends (short transfers), mixed with reads |
-| `tools/gvsync.c` | synchronous transfers for one target: on, off, or what is agreed |
+| `tools/gvsync.c` | synchronous transfers for one target: on, off, or what is agreed; the pace of asynchronous ones |
 | `tools/rdbseg.c` | what the ROM would do with a drive's RDB: partitions, file systems, loaded both ways and compared. Run it under the old ROM before burning |
 | `tools/bootnodes.c`, `resmods.c`, `segtest.c`, `gvrom.c` | test aids for the ROM build |
 | `tools/rdbfs.py` | puts a file system into an HDF's RDB, as HDToolBox does (host side) |

@@ -6,6 +6,8 @@
   first ROM boots) are gone: about 170 bytes of the ROM are free again.
   The layout of the counters is unchanged; gvstat 1.4 no longer prints them.
 - HD_SCSICMD without a command pointer is refused (IOERR_BADLENGTH).
+- `gvsync UNIT=n SLOW` / `FAST`: the pace of asynchronous transfers for one
+  target, until the next reboot. Disks start fast, as in 1.0b5.
 
 ## 1.0b5 (18.11.2026)
 
