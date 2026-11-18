@@ -886,6 +886,12 @@ static void pause1(void)
     else spin(700000);
 }
 
+/* the peripheral types with blocks: disk, WORM, CD-ROM, optical, RBC */
+static int dev_is_disk(UBYTE t)
+{
+    return t == 0 || t == 4 || t == 5 || t == 7 || t == 0x0e;
+}
+
 /* INQUIRY + READ CAPACITY (a drive still spinning up is started and waited for).
  * 1 = there, 0 = no such LUN, -1 = no target answers at that id */
 static int unit_probe(struct GVUnit *un)
@@ -901,6 +907,12 @@ static int unit_probe(struct GVUnit *un)
     if (st < 0 || got < 5 || (inq[0] & 0xe0)) return 0;
     un->devtype = inq[0] & 0x1f;
     un->removable = (inq[1] & 0x80) != 0;
+    /* not a block device (a tape, a scanner, a DaynaPORT or SCSI/Link
+     * network adapter, type 3): no MODE SENSE or READ CAPACITY. A DaynaPORT
+     * answers those with a phase error and a READ CAPACITY that hangs about
+     * 10 s, and leaves the bus slow for seconds after: 30-40 s of boot on
+     * the real A500. The unit is there for HD_SCSICMD all the same. */
+    if (!dev_is_disk(un->devtype)) return 1;
     /* write protection: bit 7 of byte 2 of the MODE SENSE(6) header (page
      * $3F, or page 0 for a drive that refuses "all pages"); a CD-ROM always */
     un->wp = un->devtype == 5;
@@ -1793,7 +1805,7 @@ static void gv_rommount(struct ConfigDev *cd)
             probe(&p);                                  /* the unit stays, for the opens to come */
             if (!(un = p.io_Data)) continue;
             if (un->devtype == 5) { cds |= 1 << id; continue; }
-            if (last) continue;
+            if (last || !dev_is_disk(un->devtype)) continue;    /* no RDB to look for on a network adapter */
             rom_rdbflags = 0;
             r = rm_mount_unit(SysBase, NULL, ExpansionBase, gv_devname, id, FALSE, NULL);
             if (r > 0) stats.rommounted += r;
