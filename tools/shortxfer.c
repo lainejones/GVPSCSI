@@ -1,5 +1,10 @@
-/* short transfers through gvpscsi.device: INQUIRY / MODE SENSE asking for
- * more than the target sends, interleaved with disk reads */
+/* SPDX-License-Identifier: GPL-3.0-only
+ * Copyright (C) 2026 Laine Jones
+ *
+ * shortxfer - short transfers through gvpscsi.device: INQUIRY and MODE SENSE
+ * asking for more than the target sends, interleaved with disk reads on
+ * unit 0. Reads only.
+ */
 #include <exec/types.h>
 #include <exec/io.h>
 #include <exec/memory.h>

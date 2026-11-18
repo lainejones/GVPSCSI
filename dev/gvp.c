@@ -2,7 +2,7 @@
  * gvpscsi.device - a driver for GVP's Series II SCSI (A530, A2000 HC+8 and
  * the G-Force/Combo boards' SCSI part). Part of GVPSCSI. GPL-3.0-only, see LICENSE.
  *
- * The board is a WD33C93(A) with GVP's own DMA controller (docs/hardware.md).
+ * The board is a WD33C93(A) with GVP's own DMA controller.
  * Every command is one "select-and-transfer": the CDB goes into the chip's
  * registers, the DMA controller is pointed at the buffer, and the chip runs
  * the whole SCSI conversation by itself and interrupts (INT2) when it is
@@ -16,7 +16,7 @@
  * Unit number = SCSI id (0-6) + 10 * LUN.
  *
  * No dos.library, no static data that a ROM copy could not set up: the same
- * code is meant to go into the board's 16 KB EPROM later.
+ * code runs from the board's 16 KB EPROM (rom/diag.S unpacks it at boot).
  */
 #include <exec/types.h>
 #include <exec/libraries.h>

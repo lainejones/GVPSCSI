@@ -30,7 +30,8 @@ CD, synchronous transfers, other SCSI devices.
   HDToolBox), TD_GETGEOMETRY, NSCMD_DEVICEQUERY, change interrupts, eject,
   write-protect state and a watchdog timer for commands that never finish.
 - **The board ROM**: a DiagArea that unpacks the driver from the ROM at boot
-  (it is stored packed, which leaves about 5.6 KB of the 16 KB free), mounts the
+  (it is stored packed, and with the CD file system fills the 16 KB to within a
+  few bytes), mounts the
   drive's partitions from its RDB and boots from them. File systems kept in
   the RDB (PFS3, for example) are loaded by the ROM's own hunk loader, so a
   PFS3 boot partition works without a file system in Kickstart. A drive
@@ -147,13 +148,19 @@ WD33C93 (not A) a smaller offset may be needed.
 | `tools/mkrom.py` | puts the DiagArea and the packed driver together as `gvpscsi.rom` (16 KB) and `gvpscsi-27C256.bin` (the 16 KB twice, for a 27C256) |
 | `tools/pack.py` | the packer for the driver in the ROM (an LZ format of its own) and a model of the ROM's unpacker, which every build is checked against |
 | `tools/gvbench.c` | speed by request size, the CPU left free meanwhile, DOS file tests; `LOG=` appends to a file |
-| `tools/gvstat.c` | the driver's counters: commands, interrupts, bounces, fast path, ROM mount progress |
+| `tools/gvstat.c` | the driver's counters: commands, interrupts, bounces, fast path, ROM mount progress, the last failed command |
+| `tools/gvscan.c` | every SCSI id as the driver sees it, with the time each step takes |
+| `tools/gvds.c` | reads as PFS3's direct-SCSI mode does, compared with CMD_READ, then a sweep; reads only |
+| `tools/gvdiag.c` | the chip and the DMA without the driver: INQUIRY and block 0 by programmed I/O and by DMA. For a board where nothing works |
+| `tools/romdump.c` | the board's ROM as the Amiga reads it, to a file, and how far its boot code got |
+| `tools/shortxfer.c` | commands that ask for more than the target sends (short transfers), mixed with reads |
 | `tools/gvsync.c` | synchronous transfers for one target: on, off, or what is agreed |
 | `tools/rdbseg.c` | what the ROM would do with a drive's RDB: partitions, file systems, loaded both ways and compared. Run it under the old ROM before burning |
 | `tools/bootnodes.c`, `resmods.c`, `segtest.c`, `gvrom.c` | test aids for the ROM build |
 | `tools/rdbfs.py` | puts a file system into an HDF's RDB, as HDToolBox does (host side) |
 | `tools/mkiso.py` | a small bootable Amiga CD image for testing the CD boot (host side) |
 | `docs/benchmarks.md` | WinUAE and real-A500 numbers |
+| `CHANGELOG.md` | what changed, version by version |
 
 ## Building
 
@@ -164,9 +171,24 @@ PATH=/opt/amiga/bin:$PATH make
 ```
 
 `out/` then holds `gvpscsi.device`, the tools, `gvpscsi.rom` and
-`gvpscsi-27C256.bin`. `make DEBUG=1` builds a driver with debug output.
+`gvpscsi-27C256.bin`. `make DEBUG=1` builds a driver with debug output
+(it does not fit the ROM: for a disk-loaded driver only).
 Everything is built for the 68000: the A530 is an A500 board, and the HC+8
 sits in 68000 A2000s too.
+
+## Burning the ROM
+
+The board takes a 27C128 (16 KB) or a 27C256: for a 27C256 burn
+`gvpscsi-27C256.bin`, which holds the 16 KB twice. Check the programmer's
+checksum against the one in the release notes before writing.
+
+An A530 has a jumper for booting from its SCSI ROM (the "auto-boot" switch
+on the case sets it). With it open the machine ignores the ROM and goes to
+the insert-disk screen, whatever is in the socket: check it first when a
+new chip seems dead.
+
+Keep the 4.15 chip. If the new ROM does not boot, hold the left mouse
+button at power-on (the mount is skipped) or put the old chip back.
 
 ## Mount parameters
 

@@ -133,3 +133,47 @@ the request (1% free at 256 KB): it busy-waits while the DMA runs. Our
 driver sleeps on the board's interrupt, so the same test should leave the
 CPU mostly free - if INT2 works on the real card, which is the first thing
 to look at after the burn (gvstat: INT2 calls vs commands).
+
+(That did not hold: see the next section. While the DMA runs it has the
+bus, and the CPU gets next to nothing under either driver.)
+
+## The real A500, 1.0b5 against 4.15, 2026-11-18
+
+The same machine and disk, the driver from an EPROM in the A530, PrismNet
+running over the BlueSCSI's DaynaPORT (it polls the same bus). gvbench
+unit 1, 3 s a test, files in DH1:GVPbench.
+
+| request | 4.15 read KB/s | 4.15 CPU free | 1.0b5 read KB/s | 1.0b5 CPU free |
+|---|---|---|---|---|
+| 512 | 56 | 58% | 85 | 44% |
+| 4 KB | 362 | 50% | 474 | 29% |
+| 16 KB | 825 | 34% | 943 | 14% |
+| 64 KB | 1407 | 18% | 1563 | 7% |
+| 256 KB | 2124 | 2% | 2000 | 1% |
+
+| PFS3 files | 4.15 | 1.0b5 |
+|---|---|---|
+| write 4 MB | 1342 KB/s | 1335 KB/s |
+| read 4 MB | 1445 KB/s | 1525 KB/s |
+| create / read / delete 200 x 4 KB | 31 / 42 / 77 per s | 29 / 40 / 65 per s |
+
+With the network stopped 4.15 reads 98 / 605 / 1289 / 1770 / 2161 KB/s and
+4 MB files at 1450 (write) and 1784 (read); 1.0b5 has not been measured
+that way.
+
+What made the difference was the WD33C93A's transfer period. The chip
+paces its REQ/ACK by the period bits of the sync register even for an
+asynchronous target, and 0 there is its slowest, 8 clock cycles a byte.
+A 1 MB READ(10) straight on the chip, by period:
+
+| period (cycles) | 8 (reg 0) | 7 | 6 | 5 | 4 | 3 | 2 |
+|---|---|---|---|---|---|---|---|
+| KB/s | 1137 | 1312 | 1551 | 1828 | 2226 | 2226 | 2327 |
+
+The data was the same every time. The driver uses 4 cycles for disks and
+leaves other device types at 8. Before that (the first burns) it read
+64 KB requests at 905 KB/s.
+
+The CPU left free is lower than under 4.15 at every size but the
+smallest reads are faster; where the time goes has not been looked at.
+

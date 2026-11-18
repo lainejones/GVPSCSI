@@ -1,0 +1,46 @@
+# Changes
+
+## 1.0b5 (18.11.2026)
+
+The first version that ran from an EPROM in a real A530 (A500, BlueSCSI v2
+with disks, a CD drive and a DaynaPORT network adapter on one bus).
+Everything below came out of those runs; none of it showed in WinUAE.
+
+- Data in needs the chip's data-direction bit. Without it a real WD33C93A
+  stops before a byte has moved; no read worked.
+- A device that is not a disk (a DaynaPORT, a tape, a scanner) is no longer
+  asked for its capacity or an RDB. The DaynaPORT answered those so slowly
+  that the boot took 30-40 s longer.
+- Short transfers (the target sends less than was asked for, as a DaynaPORT
+  does for every packet): the status byte is read by hand and the command
+  finished from there. Before, the chip was reset, the target was left on
+  the bus and every disk command after it failed until the target gave up:
+  PFS3's "Read 2 Error 170" as soon as the network started.
+- A parity error in is recognised, and a target left waiting in MESSAGE OUT
+  gets an ABORT instead of sitting there until its own watchdog resets the
+  bus.
+- Disks are read and written at the chip's 4-cycle transfer period instead
+  of its slowest: 64 KB reads went from 905 to 1563 KB/s (4.15: 1407).
+- gvstat shows the last failed command (CDB, chip status, phase).
+- New tools: gvscan, gvds, gvdiag, romdump, shortxfer.
+
+## 1.0b4 (3.11.2026)
+
+- The fast path: plain reads and writes are started in the caller's context
+  and finished in the interrupt server, also for direct SCSI (HD_SCSICMD
+  with READ(10) / WRITE(10)).
+- The ROM: the driver is stored packed; a drive not ready is started and
+  waited for; "last disk" ends the scan; the left mouse button skips the
+  mount; boots from a CD, with a small ISO 9660 file system of its own.
+- Synchronous transfers per target (gvsync), off by default, with parity
+  checking and a fallback to asynchronous.
+
+## 1.0b3 (3.11.2026)
+
+- The board ROM: DiagArea, hunk loader, boot-time mount from the RDB, file
+  systems loaded from the RDB (PFS3).
+
+## 1.0b1, 1.0b2 (2.11.2026)
+
+- The driver: select-and-transfer with DMA, bounce buffer, TD64 and NSD,
+  HD_SCSICMD, change interrupts, watchdog.
