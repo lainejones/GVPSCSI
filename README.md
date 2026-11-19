@@ -41,9 +41,10 @@ and disc changes, synchronous transfers, other SCSI devices.
 - **Safe start**: hold the left mouse button alone at power-on or reset and
   the ROM mounts nothing for that boot, so the machine starts from floppy
   (or shows the insert-disk screen) even when a hard disk's startup is
-  broken. Only the mount is skipped: gvpscsi.device is still loaded, so
-  HDToolBox or a mount list reaches the drives, and the board's
-  accelerator and memory are not affected. With both buttons held
+  broken. Only the hard disk boot is stopped. The board's processor (the
+  A530's 68030) and its memory stay active, so the machine runs at full
+  speed with all its RAM; gvpscsi.device is still loaded too, so
+  HDToolBox or a mount list reaches the drives. With both buttons held
   (Kickstart's boot menu) the drives are mounted and listed as usual.
 
 Unit number = SCSI ID + 10 x LUN (ID 0-6, LUN 0-7).
