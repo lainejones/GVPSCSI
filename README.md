@@ -44,8 +44,11 @@ and disc changes, synchronous transfers, other SCSI devices.
   broken. Only the hard disk boot is stopped. The board's processor (the
   A530's 68030) and its memory stay active, so the machine runs at full
   speed with all its RAM; gvpscsi.device is still loaded too, so
-  HDToolBox or a mount list reaches the drives. With both buttons held
-  (Kickstart's boot menu) the drives are mounted and listed as usual.
+  HDToolBox or a mount list reaches the drives. (The A530's own switch
+  also gets you to the insert-disk screen, but it turns the whole board
+  off: no 68030 and none of its memory, just the A500's 68000.) With both
+  buttons held (Kickstart's boot menu) the drives are mounted and listed
+  as usual.
 
 Unit number = SCSI ID + 10 x LUN (ID 0-6, LUN 0-7).
 
@@ -223,10 +226,10 @@ The board takes a 27C128 (16 KB) or a 27C256: for a 27C256 burn
 `gvpscsi-27C256.bin`, which holds the 16 KB twice. Check the programmer's
 checksum against the one in the release notes before writing.
 
-An A530 has a jumper for booting from its SCSI ROM (the "auto-boot" switch
-on the case sets it). With it open the machine ignores the ROM and goes to
-the insert-disk screen, whatever is in the socket: check it first when a
-new chip seems dead.
+An A530 has a jumper that turns the whole board off (a switch on the case
+sets it). With it open the A500 runs on its own 68000 without the A530's
+memory, ignores the ROM and goes to the insert-disk screen, whatever is in
+the socket: check it first when a new chip seems dead.
 
 Keep the 4.15 chip. If the new ROM does not boot, hold the left mouse
 button at power-on (the mount is skipped) or put the old chip back.
