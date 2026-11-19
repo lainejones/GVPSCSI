@@ -645,6 +645,24 @@ static void abort_target(void)
     msg_out(&m, 1);
 }
 
+/* data in without the DMA: after a TRANSFER INFO the chip's bytes are read
+ * one by one until its interrupt (which is left for wait_int), about 5 s at
+ * most; the number kept. The board's DMA moves words: of an odd count the
+ * last byte never reaches memory (seen on an A530: a 1-byte answer came
+ * back as none) */
+static ULONG pio_in(UBYTE *p, ULONG room)
+{
+    ULONG n = 2000000;
+    UBYTE *q = p, a;
+    while (!irq_new && !((a = SASR) & ASR_INT) && --n)
+        if (a & ASR_DBR) {
+            a = wd_r(WD_DATA);
+            if (room) { *p++ = a; room--; }
+        }
+    return p - q;
+}
+
+
 /* the target in STATUS before the transfer count ran out (a short
  * transfer: a DaynaPORT's packet is shorter than the buffer asked for it):
  * the status byte by hand, one byte of Transfer Info, as Linux's wd33c93
@@ -702,9 +720,14 @@ static int run_cmd(int id, int lun, const UBYTE *cdb, int cdblen,
     int st = GV_PHASE, own = 0, i, have = 0, dma_on = 0, resumes = 0, hand_st = -1;
     ULONG drained = 0, got = 0, plen;
 
+    /* a small answer that is no block read (the count may be odd, or the
+     * target may send an odd part of it) is read by hand, into any buffer:
+     * with a count of 0 the chip stops at the data phase, as Linux has it */
+    int pio = !out && len && len <= 4096 && (cdb[0] & 0x1f) != 0x08 && !syncreg[id];
+
     *actual = 0;
     chip_take();
-    if (len && (((ULONG)data & 1) || (ULONG)data + len > DMA_LIMIT)) {
+    if (len && !pio && (((ULONG)data & 1) || (ULONG)data + len > DMA_LIMIT)) {
         stats.bounced++;
         if (len <= BOUNCE_SIZE) dma = bounce;
         else if ((dma = AllocMem(len, MEMF_24BITDMA | MEMF_PUBLIC))) own = 1;
@@ -713,7 +736,7 @@ static int run_cmd(int id, int lun, const UBYTE *cdb, int cdblen,
     }
     DBG({ dbg_s("scsi "); dbg_x(id, 1); dbg_c(' '); for (i = 0; i < cdblen; i++) dbg_x(cdb[i], 2);
           dbg_s(" len "); dbg_x(len, 8); dbg_s(out ? " out\r\n" : " in\r\n"); });
-    if (len) {
+    if (len && !pio) {
         if (copyback) { plen = len; CachePreDMA(dma, &plen, out ? DMA_ReadFromRAM : 0); }
         dma_go(dma, out);
         dma_on = 1;
@@ -729,9 +752,10 @@ static int run_cmd(int id, int lun, const UBYTE *cdb, int cdblen,
      * target left holding REQ); WinUAE doesn't check it */
     wd_w(WD_DEST_ID, (UBYTE)(len && !out ? id | DID_DPD : id));
     wd_w(WD_SYNC, syncreg[id] ? syncreg[id] : asynctp[id]);
-    wd_w(WD_CONTROL, (len ? CTL_DMA | CTL_EDI : CTL_EDI) | (syncreg[id] ? CTL_HSP : 0));
-    set_tc(len);
+    wd_w(WD_CONTROL, (len && !pio ? CTL_DMA | CTL_EDI : CTL_EDI) | (syncreg[id] ? CTL_HSP : 0));
+    set_tc(pio ? 0 : len);
     Enable();
+    have = pio;
     csr = sat(0x00) ? wait_int(budget(cdb[0])) : CSR_NONE;
     for (;;) {
         if (!have && csr != CSR_NONE) {
@@ -757,26 +781,29 @@ static int run_cmd(int id, int lun, const UBYTE *cdb, int cdblen,
             abort_target();
             if (st != GV_PARITY) st = GV_PHASE;
         }
-        if ((csr == CSR_UNEXP_STAT || csr == CSR_SRV_STAT) && ++resumes < 8) {
+        if ((csr & 0x0f) == 0x0b && ++resumes < 8) {      /* status: $1B, $4B, $8B */
             if (dma_on) { dma_stop(); dma_on = 0; }
             hand_st = status_by_hand();
             csr = sat(hand_st >= 0 ? 0x50 : 0x46) ? wait_int(budget(cdb[0])) : CSR_NONE;
             continue;
         }
-        if ((csr == CSR_UNEXP_DIN || csr == CSR_SRV_DIN) && drained < 65536) {
-            /* more than the buffer holds (an allocation length longer than
-             * scsi_Length): the rest goes to the bounce buffer and is dropped.
-             * Data in for a caller that said write is dropped the same way,
-             * so the target gets off the bus (the chip has no bus reset);
-             * that command then fails (GV_PHASE, below) */
-            ULONG n = 512;
-            dma_stop();
-            wd_w(WD_CONTROL, CTL_DMA | CTL_EDI);
-            set_tc(n);
-            dma_go(bounce + BOUNCE_SIZE, 0);
-            dma_on = 1;
-            drained += n;
-            csr = sat(0x45) ? wait_int(budget(cdb[0])) : CSR_NONE;
+        if ((csr & 0x0f) == 0x09 && drained < 65536) {     /* data in: $19, $49, $89 */
+            /* read by hand: a small answer into the caller's buffer; what a
+             * target sends beyond the buffer (an allocation length longer
+             * than scsi_Length), or to a caller that said write, is
+             * dropped, so the target gets off the bus (the chip has no
+             * bus reset); the write then fails (GV_PHASE, below) */
+            ULONG room = pio ? len - got : 0;
+            if (dma_on) { dma_stop(); dma_on = 0; }
+            if (!room) drained += 512;
+            wd_w(WD_CONTROL, CTL_EDI);
+            set_tc(room ? room : 512);
+            Disable();
+            irq_new = 0;
+            wd_w(WD_COMMAND, CMD_XFER_INFO);
+            Enable();
+            got += pio_in(data + got, room);
+            csr = wait_int(budget(cdb[0]));
             continue;
         }
         /* a time-out or an answer we can't go on from: the chip lets go */
@@ -793,7 +820,7 @@ static int run_cmd(int id, int lun, const UBYTE *cdb, int cdblen,
     }
     if (dma_on) dma_stop();
     if (out && drained && st >= 0) st = GV_PHASE;
-    if (len) {
+    if (len && !pio) {
         /* the caches: a 68040/060's copyback cache needs the full calls; a
          * 68020/030's is write-through, so after a read one CacheClearU()
          * drops the stale lines - exec's CachePostDMA walks the buffer and

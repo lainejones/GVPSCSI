@@ -1,5 +1,17 @@
 # Changes
 
+## 1.0b10 (18.11.2026)
+
+- Reads of an odd length lost their last byte: the board's DMA moves whole
+  words (seen on a real A530 with 1, 3, 5, 7 and 9 bytes). The BlueSCSI
+  toolbox's 1-byte "count" answers came back empty, so CDChanger and
+  SDTransfer listed nothing. Answers of up to 4096 bytes to anything but a
+  block read are now read from the chip byte by byte (TRANSFER INFO without
+  the DMA, as Linux's wd33c93 driver does). The same code drops data a
+  target sends beyond the buffer; the DMA did that before.
+- The driver is built with -msmall-code and -fno-tree-ch: about 200 bytes
+  less in the packed ROM, which made room for the above.
+
 ## 1.0b9 (18.11.2026)
 
 - The left mouse button skips the ROM's mount only when it is held alone.

@@ -4,13 +4,13 @@ A new driver and boot ROM for GVP's Series II SCSI controllers: the A530 (A500
 side-car), the A2000 HC+8, and the SCSI part of the G-Force and Combo
 accelerators. It replaces GVP's `gvpscsi.device` 4.15 and its EPROM.
 
-**Status: beta (1.0b9).** Driver and ROM boot are tested in WinUAE (A500 + A530,
+**Status: beta (1.0b10).** Driver and ROM boot are tested in WinUAE (A500 + A530,
 Kickstart/OS 3.2.3, FFS and PFS3) and, since 1.0b5, from an EPROM in a real A530
 on an A500 with a BlueSCSI v2: it boots OS 3.2 from PFS3 partitions with a
 DaynaPORT network adapter on the same bus, and reads 64 KB requests at about
 1.5 MB/s where GVP's 4.15 does 1.4, and it has booted from a CD image with its
-built-in CD file system. Still untested on the real board: a real CD-ROM drive
-and disc changes, synchronous transfers, other SCSI devices.
+built-in CD file system and changed discs (BlueSCSI images). Still untested on
+the real board: a real CD-ROM drive, synchronous transfers, other SCSI devices.
 
 ## What it does
 
@@ -26,6 +26,12 @@ and disc changes, synchronous transfers, other SCSI devices.
 - **Buffers anywhere**: the DMA reaches only the low 16 MB and only even
   addresses. Other buffers (an odd address, an accelerator's 32-bit RAM) go
   through the driver's own 32 KB bounce buffer, so any buffer works.
+- **Odd lengths**: the DMA also moves whole words, so the last byte of an
+  odd count never reaches memory. Answers of up to 4096 bytes to anything
+  but a block read (INQUIRY, MODE SENSE, vendor commands such as the
+  BlueSCSI toolbox's) are therefore read from the chip byte by byte, with
+  no DMA. A block read, or a longer answer, of an odd length still loses
+  its last byte.
 - **Commands**: CMD_READ/WRITE, TD_FORMAT, the 64-bit TD_* and NSCMD_TD_*
   commands, HD_SCSICMD (direct SCSI, including PFS3's PDS mode and
   HDToolBox), TD_GETGEOMETRY, NSCMD_DEVICEQUERY, change interrupts, eject,

@@ -9,7 +9,8 @@ all: $(OUT)/gvpscsi.device $(OUT)/gvbench $(OUT)/gvstat $(OUT)/resmods $(OUT)/se
 # 68000: the A530 is an A500 board, the HC+8 sits in 68000 A2000s too
 $(OUT)/gvpscsi.device: dev/start.S dev/gvp.c dev/rdbmountcore.h dev/cdfs.h
 	@mkdir -p $(OUT)
-	$(CC) $(CFLAGS) -ffreestanding -fno-builtin -nostartfiles -nostdlib -s -o $@ dev/start.S dev/gvp.c -L/opt/amiga/m68k-amigaos/libnix/lib -lnix13 -lgcc
+# -msmall-code (16-bit PC-relative calls) and -fno-tree-ch: about 200 bytes less in the packed ROM
+	$(CC) $(CFLAGS) -msmall-code -fno-tree-ch -ffreestanding -fno-builtin -nostartfiles -nostdlib -s -o $@ dev/start.S dev/gvp.c -L/opt/amiga/m68k-amigaos/libnix/lib -lnix13 -lgcc
 	@ls -l $@
 
 clean:
