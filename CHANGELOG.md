@@ -1,5 +1,18 @@
 # Changes
 
+## 1.0b11 (18.11.2026)
+
+- A command that timed out was aborted and the chip reset with the DMA
+  still running; the next command then found the chip busy, every register
+  reading $FF, and failed too (seen on an A530 with a BlueSCSI DaynaPORT
+  poll). The DMA is now stopped first, and a chip that does not answer its
+  reset gets a second one after about a second.
+- Targets without blocks (a network adapter) get 30 s per command instead
+  of 10 s: a BlueSCSI's DaynaPORT has held a poll for over 10 s, which GVP's
+  4.15 simply waits out. A disk set to SLOW with gvsync gets 30 s too.
+- gvstat's "buffer" of the last failed command is no longer recorded
+  (shows $00000000); the room went to the above.
+
 ## 1.0b10 (18.11.2026)
 
 - Reads of an odd length lost their last byte: the board's DMA moves whole

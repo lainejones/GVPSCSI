@@ -493,8 +493,10 @@ static void board_down(void)
 /* ---- one SCSI command --------------------------------------------------- */
 
 /* How long a command may take: 10 s, except for the ones that do their work
- * before they answer (FORMAT UNIT, a START on an old drive, VERIFY, ...). */
-static ULONG budget(UBYTE op)
+ * before they answer (FORMAT UNIT, a START on an old drive, VERIFY, ...),
+ * and 30 s on a target with no blocks: a BlueSCSI's DaynaPORT has held a
+ * poll over 10 s (its Wi-Fi, it seems), and GVP's 4.15 waits for ever. */
+static ULONG budget(int id, UBYTE op)
 {
     switch (op) {
     case 0x04: case 0x48: case 0x19:                    /* FORMAT UNIT, SANITIZE, ERASE */
@@ -504,7 +506,7 @@ static ULONG budget(UBYTE op)
     case 0x01: case 0x11:                               /* REWIND, SPACE */
         return 120;
     }
-    return 10;
+    return asynctp[id] ? 10 : 30;                       /* asynctp: set for a disk (probe) */
 }
 
 /* The watchdog: a one-second timer that always runs, so a command needs no
@@ -756,7 +758,7 @@ static int run_cmd(int id, int lun, const UBYTE *cdb, int cdblen,
     set_tc(pio ? 0 : len);
     Enable();
     have = pio;
-    csr = sat(0x00) ? wait_int(budget(cdb[0])) : CSR_NONE;
+    csr = sat(0x00) ? wait_int(budget(id, cdb[0])) : CSR_NONE;
     for (;;) {
         if (!have && csr != CSR_NONE) {
             got = len - wd_tc();
@@ -784,7 +786,7 @@ static int run_cmd(int id, int lun, const UBYTE *cdb, int cdblen,
         if ((csr & 0x0f) == 0x0b && ++resumes < 8) {      /* status: $1B, $4B, $8B */
             if (dma_on) { dma_stop(); dma_on = 0; }
             hand_st = status_by_hand();
-            csr = sat(hand_st >= 0 ? 0x50 : 0x46) ? wait_int(budget(cdb[0])) : CSR_NONE;
+            csr = sat(hand_st >= 0 ? 0x50 : 0x46) ? wait_int(budget(id, cdb[0])) : CSR_NONE;
             continue;
         }
         if ((csr & 0x0f) == 0x09 && drained < 65536) {     /* data in: $19, $49, $89 */
@@ -803,19 +805,21 @@ static int run_cmd(int id, int lun, const UBYTE *cdb, int cdblen,
             wd_w(WD_COMMAND, CMD_XFER_INFO);
             Enable();
             got += pio_in(data + got, room);
-            csr = wait_int(budget(cdb[0]));
+            csr = wait_int(budget(id, cdb[0]));
             continue;
         }
-        /* a time-out or an answer we can't go on from: the chip lets go */
+        /* a time-out or an answer we can't go on from: the chip lets go.
+         * The DMA first: the chip was aborted and reset with it still on,
+         * and the next command found the chip busy, reading $FF (an A530) */
         DBG({ dbg_s("  csr "); dbg_x(csr, 2); dbg_s("\r\n"); });
+        if (dma_on) { dma_stop(); dma_on = 0; }
         stats.fails++;
         stats.fail_csr = csr | (ULONG)wd_r(WD_PHASE) << 8 | (ULONG)(resumes & 0xff) << 16 | (drained >> 10) << 24;
         for (i = 0; i < 8; i++) ((UBYTE *)&stats.fail_cdb0)[i] = i < cdblen ? cdb[i] : 0;   /* and fail_cdb1 */
         stats.fail_len = len;
         stats.fail_got = len - wd_tc();
-        stats.fail_data = (ULONG)data;
         if (csr == CSR_NONE) { Disable(); wd_w(WD_COMMAND, CMD_WD_ABORT); Enable(); wait_int(1); }
-        wd_reset();
+        if (!wd_reset()) { spin(700000); wd_reset(); }         /* a chip that did not answer: again after ~1 s */
         break;
     }
     if (dma_on) dma_stop();
