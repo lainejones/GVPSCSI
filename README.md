@@ -12,6 +12,13 @@ DaynaPORT network adapter on the same bus, and reads 64 KB requests at about
 built-in CD file system and changed discs (BlueSCSI images). Still untested on
 the real board: a real CD-ROM drive, synchronous transfers, other SCSI devices.
 
+**Known issue.** On the A530 with a BlueSCSI DaynaPORT, the SCSI chip now and
+then stops answering for a moment (every register reads $FF), about once in
+150,000 commands; the ones recorded were network polls. That command fails (a
+lost network packet), the driver resets the chip and carries on. The cause is
+not found yet. `gvstat` counts these as failed commands with
+70,001 busy polls each.
+
 ## What it does
 
 - **gvpscsi.device**: drives the board's WD33C93 SCSI chip and GVP's DMA

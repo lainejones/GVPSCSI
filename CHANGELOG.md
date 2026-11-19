@@ -12,6 +12,8 @@
   4.15 simply waits out. A disk set to SLOW with gvsync gets 30 s too.
 - gvstat's "buffer" of the last failed command is no longer recorded
   (shows $00000000); the room went to the above.
+- Known: the chip still stops answering now and then (3 times in 455,905
+  commands on the A500, all recovered by the chip reset); see the README.
 
 ## 1.0b10 (18.11.2026)
 
