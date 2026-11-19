@@ -38,8 +38,13 @@ and disc changes, synchronous transfers, other SCSI devices.
   PFS3 boot partition works without a file system in Kickstart. A drive
   that is still spinning up is started and waited for (about 10 s). An RDB
   with "last disk" set ends the scan, so empty ids after it cost no time.
-  Holding the left mouse button alone at power-on skips the mount for that
-  boot; with both buttons (Kickstart's boot menu) the drives are mounted.
+- **Safe start**: hold the left mouse button alone at power-on or reset and
+  the ROM mounts nothing for that boot, so the machine starts from floppy
+  (or shows the insert-disk screen) even when a hard disk's startup is
+  broken. Only the mount is skipped: gvpscsi.device is still loaded, so
+  HDToolBox or a mount list reaches the drives, and the board's
+  accelerator and memory are not affected. With both buttons held
+  (Kickstart's boot menu) the drives are mounted and listed as usual.
 
 Unit number = SCSI ID + 10 x LUN (ID 0-6, LUN 0-7).
 
