@@ -1,6 +1,6 @@
 # Changes
 
-## Not released yet
+## 1.0b12 (11.12.2026)
 
 - The ROM no longer holds the driver as a hunk file. `tools/mkrom.py` lays
   its hunks out as one segment and turns the 515 relocations into a table
@@ -18,6 +18,10 @@
   written and read back at 3 and at 2 compared the same, but one read at
   2 failed with the drive's medium error under network load. The default
   stays 4.
+- Seen in this version's tests on the A500 and not explained yet: 7 failed
+  commands in 278,626 with the network running, and one read that ended
+  with error 25 after the BlueSCSI missed a selection (see the README's
+  known issues).
 
 ## 1.0b11 (18.11.2026)
 

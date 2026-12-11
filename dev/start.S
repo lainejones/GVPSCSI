@@ -38,7 +38,7 @@ _gv_devname:
     .ascii  "$VER: "
     .globl  _gv_idstring
 _gv_idstring:
-    .ascii  "gvpscsi.device 1.0b11 (18.11.2026)"
+    .ascii  "gvpscsi.device 1.0b12 (11.12.2026)"
     .byte   13,10,0
     .even
 

@@ -4,7 +4,7 @@ A new driver and boot ROM for GVP's Series II SCSI controllers: the A530 (A500
 side-car), the A2000 HC+8, and the SCSI part of the G-Force and Combo
 accelerators. It replaces GVP's `gvpscsi.device` 4.15 and its EPROM.
 
-**Status: beta (1.0b11).** Driver and ROM boot are tested in WinUAE (A500 + A530,
+**Status: beta (1.0b12).** Driver and ROM boot are tested in WinUAE (A500 + A530,
 Kickstart/OS 3.2.3, FFS and PFS3) and, since 1.0b5, from an EPROM in a real A530
 on an A500 with a BlueSCSI v2: it boots OS 3.2 from PFS3 partitions with a
 DaynaPORT network adapter on the same bus, and reads 64 KB requests at about
@@ -17,7 +17,13 @@ then stops answering for a moment (every register reads $FF), about once in
 150,000 commands; the ones recorded were network polls. That command fails (a
 lost network packet), the driver resets the chip and carries on. The cause is
 not found yet. `gvstat` counts these as failed commands with
-70,001 busy polls each.
+70,001 busy polls each. In the tests of 1.0b12 (disk benchmarks with the
+network running) it was 7 in 278,626 commands.
+
+**Known issue.** In the same tests one read ended with error 25: the BlueSCSI
+did not answer a selection and then answered the retry with a medium error,
+which the driver passes on. It happened once, at `gvsync PERIOD=2`; whether
+the drive or the driver is at fault is not known yet.
 
 ## What it does
 
@@ -44,7 +50,8 @@ not found yet. `gvstat` counts these as failed commands with
   HDToolBox), TD_GETGEOMETRY, NSCMD_DEVICEQUERY, change interrupts, eject,
   write-protect state and a watchdog timer for commands that never finish.
 - **The board ROM**: a DiagArea that unpacks the driver from the ROM at boot
-  (it is stored packed, and with the CD file system nearly fills the 16 KB),
+  (it is stored packed; with the CD file system about 1 KB of the 16 KB is
+  left),
   mounts the
   drive's partitions from its RDB and boots from them. File systems kept in
   the RDB (PFS3, for example) are loaded by the ROM's own hunk loader, so a
@@ -158,6 +165,12 @@ gvsync UNIT=1
 
 It lasts until the next reboot. The fast pace has been measured with a
 BlueSCSI v2 only.
+
+`gvsync UNIT=1 PERIOD=<n>` sets the pace in chip cycles a byte, 2 (the
+fastest) to 8 (SLOW); FAST is 4. It is there for measuring. On an A530 with
+a BlueSCSI v2, 3 or 2 cycles read 256 KB requests 3 to 10% faster than 4
+and smaller requests no faster, and one read at 2 failed (see the known
+issues), so disks stay at 4.
 
 ## Synchronous transfers (experimental)
 
