@@ -1,5 +1,24 @@
 # Changes
 
+## Not released yet
+
+- The ROM no longer holds the driver as a hunk file. `tools/mkrom.py` lays
+  its hunks out as one segment and turns the 515 relocations into a table
+  of a byte each; `rom/diag.S` unpacks straight into that segment and has
+  a loader of a few lines in place of the hunk loader. The driver itself is
+  unchanged. 1,023 bytes of the ROM were free with that (1.0b11: 6).
+  Tested in WinUAE (boots with the host disk, from the SCSI disk and from
+  a CD with the built-in file system) and on an A500 with an A530: boots,
+  gvbench as 1.0b5, no failed commands.
+- `gvsync UNIT=<n> PERIOD=<2-8>` sets the pace of asynchronous transfers
+  in the chip's clock cycles a byte, for measuring; disks still start at 4
+  (FAST). 986 bytes of the ROM are free. On an A500 with an A530 and a
+  BlueSCSI, 3 or 2 cycles read 256 KB requests 3 to 10% faster (2,075 /
+  2,288 / 2,236 KB/s at 4 / 3 / 2) and smaller requests no faster; a file
+  written and read back at 3 and at 2 compared the same, but one read at
+  2 failed with the drive's medium error under network load. The default
+  stays 4.
+
 ## 1.0b11 (18.11.2026)
 
 - A command that timed out was aborted and the chip reset with the DMA

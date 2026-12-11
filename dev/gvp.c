@@ -159,10 +159,12 @@ struct GVUnit {
 /* private commands to the driver task */
 #define GV_PROBE    0x7fe0          /* io_Offset = unit number; io_Data <- the unit or NULL */
 #define GV_SYNC     0x7fe1          /* io_Length 1 = synchronous, 0 = asynchronous, 2 = ask,
-                                     * 3 / 4 = the slow / fast asynchronous pace (asynctp);
+                                     * 3 / 4 = the slow / fast asynchronous pace (asynctp),
+                                     * $12-$17 = that pace as 2-7 clock cycles a byte;
                                      * io_Actual <- the WD sync register | period << 8 (4 ns
                                      * units) | offset << 16 | 1 << 24 when sync is wanted |
-                                     * 1 << 25 the fast pace | 1 << 26 (this driver has the pace) */
+                                     * 1 << 25 the fast pace | 1 << 26 (this driver has the pace) |
+                                     * the pace's cycles << 20 (0 = 8) | 1 << 27 (it takes them) */
 #define GV_STATS    0x7ff0          /* io_Data/io_Length: a GVStats to fill; the counters start over */
 
 /* what the driver did since the last GV_STATS (tools/gvstat) */
@@ -1317,8 +1319,11 @@ static void perform(struct IOStdReq *io)
     case GV_PROBE:          probe(io); break;
     case GV_SYNC:
         if (io->io_Length < 2) { syncwant[un->id] = (UBYTE)io->io_Length; sync_set(un, io->io_Length); }
-        else if (io->io_Length > 2) asynctp[un->id] = io->io_Length == 4 ? ASYNC_TP : 0;
+        else if (io->io_Length > 2)
+            asynctp[un->id] = io->io_Length == 4 ? ASYNC_TP :
+                              io->io_Length >= 0x12 && io->io_Length <= 0x17 ? (UBYTE)(io->io_Length << 4) & 0x70 : 0;
         io->io_Actual = syncreg[un->id] | (ULONG)syncper[un->id] << 8 | (ULONG)syncoff[un->id] << 16 |
+                        (ULONG)asynctp[un->id] << 16 | 1UL << 27 |
                         (ULONG)(syncwant[un->id] != 0) << 24 | (ULONG)(asynctp[un->id] != 0) << 25 | 1UL << 26 |
                         (ULONG)syncres[un->id] << 28;
         break;
