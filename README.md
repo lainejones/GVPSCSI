@@ -201,7 +201,7 @@ WD33C93 (not A) a smaller offset may be needed.
 | `dev/gvp.c`, `dev/start.S` | the driver |
 | `dev/cdfs.h` | the small read-only ISO 9660 file system for the ROM's CD boot |
 | `dev/rdbmountcore.h` | RDB reading, hunk loading and mounting, shared by the ROM and the tools |
-| `rom/diag.S` | the board ROM's DiagArea: unpacker and hunk loader |
+| `rom/diag.S` | the board ROM's DiagArea: unpacker and loader (one segment, a relocation table of a byte an entry) |
 | `tools/mkrom.py` | puts the DiagArea and the packed driver together as `gvpscsi.rom` (16 KB) and `gvpscsi-27C256.bin` (the 16 KB twice, for a 27C256) |
 | `tools/pack.py` | the packer for the driver in the ROM (an LZ format of its own) and a model of the ROM's unpacker, which every build is checked against |
 | `tools/gvbench.c` | speed by request size, the CPU left free meanwhile, DOS file tests; `LOG=` appends to a file |
