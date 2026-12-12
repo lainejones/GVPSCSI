@@ -12,14 +12,33 @@ DaynaPORT network adapter on the same bus, and reads 64 KB requests at about
 built-in CD file system and changed discs (BlueSCSI images). Still untested on
 the real board: a real CD-ROM drive, synchronous transfers, other SCSI devices.
 
-**Known issue.** On the A530 with a BlueSCSI DaynaPORT, the SCSI chip now and
-then stops answering for a moment (every register reads $FF), about once in
-150,000 commands; the ones recorded were network polls. That command fails (a
-lost network packet), the driver resets the chip and carries on. The cause is
-not found yet. `gvstat` counts these as failed commands with
-70,001 busy polls each. In the tests of 1.0b12 (disk benchmarks with the
-network running) it was 7 in 278,626 commands.
+**Known issue (1.0b12 and older): read errors with a network adapter on the
+bus.** On the A530 the SCSI chip now and then stops answering for about a
+second (every register reads $FF). The command in progress fails, the driver
+resets the chip and carries on. `gvstat` shows each event as failed commands
+with 70,001 busy polls.
 
+- It happens only after a command whose target sent less data than was asked
+  for, where the driver reads the status byte by hand: about once in 10,000
+  such commands. Disks almost never end a command that way; a BlueSCSI
+  DaynaPORT does at every packet poll, several times a second.
+- So without a network adapter it does not show: two hours of disk benchmarks,
+  about 394,000 commands, without one failure.
+- With the network running, the failed command is often a network poll (a lost
+  packet, sent again by TCP), but the command right after it can fail too, and
+  that may be a disk read or write: a program then gets a read or write error
+  (error 20). In an hour of disk benchmarks with the network running it was 5
+  of 12 rounds. No wrong data was seen in any test, only failed commands.
+- It is not the network adapter itself: the same failures come from a disk
+  alone when a test program sends it short transfers, network stopped.
+- Likely cause, being tested (11.12.2026): the driver reads the chip's status
+  register too soon after its interrupt shows. A test build with a pause of a
+  few microseconds there ran 270,000 of these commands without a failure. The
+  fix is planned for the next beta.
+
+Until then: on a machine with a DaynaPORT on the same bus, expect an
+occasional read or write error under heavy disk and network load together;
+trying again works.
 **Known issue.** In the same tests one read ended with error 25: the BlueSCSI
 did not answer a selection and then answered the retry with a medium error,
 which the driver passes on. It happened once, at `gvsync PERIOD=2`; whether
