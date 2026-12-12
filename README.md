@@ -31,10 +31,12 @@ with 70,001 busy polls.
   of 12 rounds. No wrong data was seen in any test, only failed commands.
 - It is not the network adapter itself: the same failures come from a disk
   alone when a test program sends it short transfers, network stopped.
-- Likely cause, being tested (11.12.2026): the driver reads the chip's status
-  register too soon after its interrupt shows. A test build with a pause of a
-  few microseconds there ran 270,000 of these commands without a failure. The
-  fix is planned for the next beta.
+- The cause is not found yet. It comes and goes: the same driver code that
+  failed about once in 10,000 in the afternoon ran 160,000 of these commands
+  without a failure a few hours later, after the machine had been switched
+  off and the EPROM changed. A pause before the chip's status register is
+  read (tried 11.12.2026) is therefore not shown to be the fix. Under test:
+  whether it depends on how long the machine has been running.
 
 Until then: on a machine with a DaynaPORT on the same bus, expect an
 occasional read or write error under heavy disk and network load together;
