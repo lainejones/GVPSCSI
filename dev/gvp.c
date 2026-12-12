@@ -178,7 +178,8 @@ struct GVStats {
     ULONG timeouts;
     ULONG romstep;          /* how far the ROM's boot-time mount got (gv_rommount) */
     ULONG rommounted;       /* partitions it put on the boot list */
-    ULONG spare[8];         /* (boot-node debugging up to 1.0b5; kept so the layout stays) */
+    ULONG spare[8];         /* [0] statuses by hand the target made us wait for, [1] of them given up;
+                             * the rest unused (boot-node debugging up to 1.0b5; the layout stays) */
     ULONG romfs;            /* file systems loaded from RDBs at ROM boot */
     ULONG fast;             /* reads/writes finished on the fast path (started in the caller, ended in the ISR) */
     ULONG fast_fb;          /* ... handed to the task instead (an error, a time-out) */
@@ -675,19 +676,42 @@ static ULONG pio_in(UBYTE *p, ULONG room)
  * real WD33C93A only stops with $4B again (WinUAE takes it), and after
  * the chip reset the target sat in STATUS: every command after it failed
  * until the BlueSCSI gave up (PFS3's "Read 2 Error 170" with PrismNet
- * running). The status byte, or -1. */
-static int status_by_hand(void)
+ * running). The status byte, or -1.
+ *
+ * A target may take its time over that byte: a BlueSCSI whose Wi-Fi is
+ * joining its access point again stands still for a second or more, in
+ * the middle of this handshake as anywhere else. The first look is the
+ * polled one (the byte is there within microseconds as a rule); after it
+ * the wait goes on for secs, a look at each of the watchdog's seconds and
+ * at each interrupt, with the system running in between. Given up after
+ * one poll (to 1.0b12), the chip was left busy in its Transfer Info, the
+ * select-and-transfer could not be started again and the command failed:
+ * seen on an A530 as read errors whenever the BlueSCSI's Wi-Fi was
+ * roaming, once in 10,000 of these commands. */
+static int status_by_hand(ULONG secs)
 {
-    ULONG n = 70000;
-    int b = -1;
-    UBYTE asr;
+    ULONG n = 70000, t0 = wd_secs, rounds = secs * 10;
+    int b = -1, waited = 0;
+    UBYTE asr = 0;
     wd_w(WD_CONTROL, CTL_EDI);                      /* polled: no DMA */
     Disable();
+    irq_new = 0;
     wd_w(WD_COMMAND, CMD_XFER_INFO | CMD_SBT);
-    while (n--) {
-        asr = SASR;
-        if (asr & ASR_DBR) b = wd_r(WD_DATA);
-        if (asr & ASR_INT) break;
+    for (;;) {
+        while (n--) {
+            asr = SASR;
+            if (asr & ASR_DBR) b = wd_r(WD_DATA);
+            if (asr & ASR_INT) break;
+        }
+        /* irq_new: the chip's interrupt came while we slept and the
+         * interrupt server has taken it (no byte: the target is gone) */
+        if ((asr & ASR_INT) || irq_new) break;
+        if (task ? wd_secs - t0 > secs : !rounds--) { stats.spare[1]++; break; }
+        if (!waited) { waited = 1; stats.spare[0]++; }
+        Enable();
+        if (task) task_wait(); else spin(70000);
+        Disable();
+        n = 5000;
     }
     (void)wd_r(WD_STATUS);                          /* the transfer's interrupt, ours */
     spin(8);                                        /* 7 us before the next command (the WD33C93A's rule, as Linux waits) */
@@ -705,7 +729,7 @@ static void fast_release(void)
     UBYTE csr = fb_last;
     fb_last = CSR_NONE;
     if (csr == CSR_UNEXP_STAT || csr == CSR_SRV_STAT) {
-        if (status_by_hand() >= 0 && sat(0x50)) wait_int(1);
+        if (status_by_hand(10) >= 0 && sat(0x50)) wait_int(1);
         return;
     }
     if (csr == CSR_PARITY || csr == CSR_PARITY_ATN) {
@@ -787,7 +811,7 @@ static int run_cmd(int id, int lun, const UBYTE *cdb, int cdblen,
         }
         if ((csr & 0x0f) == 0x0b && ++resumes < 8) {      /* status: $1B, $4B, $8B */
             if (dma_on) { dma_stop(); dma_on = 0; }
-            hand_st = status_by_hand();
+            hand_st = status_by_hand(budget(id, cdb[0]));
             csr = sat(hand_st >= 0 ? 0x50 : 0x46) ? wait_int(budget(id, cdb[0])) : CSR_NONE;
             continue;
         }

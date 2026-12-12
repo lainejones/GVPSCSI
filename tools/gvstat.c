@@ -11,7 +11,7 @@
 #include <proto/dos.h>
 #include <stdio.h>
 
-static const char ver[] __attribute__((used)) = "$VER: gvstat 1.4 (18.11.2026) GVPSCSI";
+static const char ver[] __attribute__((used)) = "$VER: gvstat 1.5 (12.12.2026) GVPSCSI";
 
 struct GVStats { ULONG cmds, isr_calls, isr_ours, bsy_spins, waits, bounced, timeouts, romstep, rommounted,
                  spare[8],
@@ -54,6 +54,9 @@ int main(void)
                        (unsigned long)((st.fb_csr >> 16) & 0xff));
             printf("failed commands (chip reset): %lu  parity errors %lu  ABORTs sent %lu  status by hand %lu\n",
                    (unsigned long)st.fails, (unsigned long)st.parity, (unsigned long)st.aborts, (unsigned long)st.handst);
+            if (st.spare[0])        /* 1.0b13 on */
+                printf("  of them the target made the driver wait for: %lu  given up: %lu\n",
+                       (unsigned long)st.spare[0], (unsigned long)st.spare[1]);
             if (st.fails)
                 printf("  last: CSR $%02lx phase $%02lx resumes %lu drained %lu KB; CDB %08lx %08lx;"
                        " length %lu, moved %lu, buffer $%08lx\n",

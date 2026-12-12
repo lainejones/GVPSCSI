@@ -1,5 +1,28 @@
 # Changes
 
+## 1.0b13 (12.12.2026)
+
+- **The read errors with a network adapter on the bus are explained, and the
+  driver now waits them out.** They were not the chip: a BlueSCSI whose Wi-Fi
+  keeps changing access points stands still for a second or so each time,
+  and the driver gave a target only one poll (about half a second) for the
+  status byte it reads by hand after a short transfer. The chip was then
+  still busy, the command could not go on and failed, and the next one
+  often with it. Found by the clock: on the test A530 every failure of two
+  days lay in the hours in which the router's log shows the BlueSCSI being
+  thrown from one access point to the other every 20-30 seconds, and none
+  outside them, with the same code and the same EPROM. The wait for that
+  byte now lasts as long as any other wait for the target (10 s for a
+  disk). `gvstat` 1.5 counts how often a target made the driver wait.
+  Not yet proven on the real board: it takes a roaming BlueSCSI to test.
+- Synchronous transfers tested on a real A530 with a BlueSCSI v2
+  (`gvsync UNIT=n ON`): agreed at 208 ns, offset 12; reads and writes of
+  512 KB files compared, 60,000 commands of the test patterns without an
+  error. No faster than asynchronous at pace 4 (the board's DMA is the
+  limit, about 2.1 MB/s), so it stays off unless asked for.
+- `gvhammer` (new, tools/): sends a disk the transfers a network adapter
+  produces, to reproduce such faults without a network.
+
 ## 1.0b12 (11.12.2026)
 
 - The ROM no longer holds the driver as a hunk file. `tools/mkrom.py` lays

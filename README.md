@@ -4,48 +4,38 @@ A new driver and boot ROM for GVP's Series II SCSI controllers: the A530 (A500
 side-car), the A2000 HC+8, and the SCSI part of the G-Force and Combo
 accelerators. It replaces GVP's `gvpscsi.device` 4.15 and its EPROM.
 
-**Status: beta (1.0b12).** Driver and ROM boot are tested in WinUAE (A500 + A530,
+**Status: beta (1.0b13).** Driver and ROM boot are tested in WinUAE (A500 + A530,
 Kickstart/OS 3.2.3, FFS and PFS3) and, since 1.0b5, from an EPROM in a real A530
 on an A500 with a BlueSCSI v2: it boots OS 3.2 from PFS3 partitions with a
 DaynaPORT network adapter on the same bus, and reads 64 KB requests at about
 1.5 MB/s where GVP's 4.15 does 1.4, and it has booted from a CD image with its
-built-in CD file system and changed discs (BlueSCSI images). Still untested on
-the real board: a real CD-ROM drive, synchronous transfers, other SCSI devices.
+built-in CD file system and changed discs (BlueSCSI images). Synchronous
+transfers are tested there too (`gvsync UNIT=n ON`; the BlueSCSI agrees to
+208 ns, offset 12; reads and writes compared): they work and are no faster
+than the default on an A530, whose DMA is the limit at about 2.1 MB/s, so they
+stay off unless asked for. Still untested on the real board: a real CD-ROM
+drive (only CD images on a BlueSCSI), other SCSI devices.
 
-**Known issue (1.0b12 and older): read errors with a network adapter on the
-bus.** On the A530 the SCSI chip now and then stops answering for about a
-second (every register reads $FF). The command in progress fails, the driver
-resets the chip and carries on. `gvstat` shows each event as failed commands
-with 70,001 busy polls.
+**Fixed in 1.0b13: read errors with a BlueSCSI on Wi-Fi.** Up to 1.0b12 a
+machine with a BlueSCSI DaynaPORT could get read or write errors (error 20)
+and lost packets in bursts lasting hours, with quiet hours in between;
+`gvstat` showed failed commands with 70,001 busy polls each. The cause was
+not the chip or the board: a BlueSCSI whose Wi-Fi keeps changing between two
+access points stands still for a second or so each time, and the driver gave
+a target only about half a second for the status byte it reads by hand after
+a short transfer (every packet poll of a DaynaPORT is one). 1.0b13 waits as
+long there as everywhere else, 10 seconds for a disk. Tested on the A530 with
+the BlueSCSI roaming: seven such stalls in half an hour, all waited out, no
+failed command; `gvstat` 1.5 counts them. No wrong data was seen in any test
+before or after, only failed commands. If your BlueSCSI sits between two
+access points of a mesh, binding it to one of them in the router cures the
+stalls themselves.
 
-- It happens only after a command whose target sent less data than was asked
-  for, where the driver reads the status byte by hand: about once in 10,000
-  such commands. Disks almost never end a command that way; a BlueSCSI
-  DaynaPORT does at every packet poll, several times a second.
-- So without a network adapter it does not show: two hours of disk benchmarks,
-  about 394,000 commands, without one failure.
-- With the network running, the failed command is often a network poll (a lost
-  packet, sent again by TCP), but the command right after it can fail too, and
-  that may be a disk read or write: a program then gets a read or write error
-  (error 20). In an hour of disk benchmarks with the network running it was 5
-  of 12 rounds. No wrong data was seen in any test, only failed commands.
-- It is not the network adapter itself: the same failures come from a disk
-  alone when a test program sends it short transfers, network stopped.
-- The cause is not found yet. It comes and goes: the same driver code that
-  failed about once in 10,000 in the afternoon ran 160,000 of these commands
-  without a failure a few hours later, after the machine had been switched
-  off and the EPROM changed. A pause before the chip's status register is
-  read (tried 11.12.2026) is therefore not shown to be the fix. Under test:
-  whether it depends on how long the machine has been running.
-
-Until then: on a machine with a DaynaPORT on the same bus, expect an
-occasional read or write error under heavy disk and network load together;
-trying again works.
-**Known issue.** In the same tests one read ended with error 25: the BlueSCSI
-did not answer a selection and then answered the retry with a medium error,
-which the driver passes on. It happened once, at `gvsync PERIOD=2`; whether
-the drive or the driver is at fault is not known yet.
-
+**Known issue.** In the tests of 1.0b12 one read ended with error 25: the
+BlueSCSI did not answer a selection and then answered the retry with a medium
+error, which the driver passes on. It happened once, at `gvsync PERIOD=2`,
+on a day the BlueSCSI's Wi-Fi was roaming; whether that was the reason is not
+shown.
 ## What it does
 
 - **gvpscsi.device**: drives the board's WD33C93 SCSI chip and GVP's DMA
