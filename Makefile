@@ -1,4 +1,4 @@
-# GVPSCSI - a driver for GVP's Series II SCSI (A530, A2000 HC+8, G-Force/Combo).
+# GVPSCSI - replacement firmware (boot ROM and driver) for GVP's Series II SCSI (A530, A2000 HC+8, G-Force/Combo).
 # Build under WSL with amiga-gcc:  PATH=/opt/amiga/bin:$PATH make
 CC      = m68k-amigaos-gcc
 CFLAGS  = -m68000 -Os -noixemul -Wall -Wno-pointer-sign -fomit-frame-pointer $(if $(DEBUG),-DGVDEBUG)

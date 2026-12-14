@@ -1,17 +1,21 @@
 # GVPSCSI
 
-A new driver and boot ROM for GVP's Series II SCSI controllers: the A530 (A500
-side-car), the A2000 HC+8, and the SCSI part of the G-Force and Combo
-accelerators. It replaces GVP's `gvpscsi.device` 4.15 and its EPROM.
+New firmware for GVP's Series II SCSI controllers: the A530 (A500 side-car),
+the A2000 HC+8, and the SCSI part of the G-Force and Combo accelerators.
+
+It is one EPROM that replaces GVP's own (version 4.15). Nothing is installed
+on the disk: the ROM holds the boot code, the SCSI driver
+(`gvpscsi.device`) and a small CD file system, written from scratch, and
+the board starts from it as it did from GVP's chip.
 
 **Version 1.0.** It runs from an EPROM in a real A530 on an A500; see
 [Tested with](#tested-with) for what has and has not been tried.
 
 ## Features
 
-- **Drop-in replacement**: one EPROM, the same device name
-  (`gvpscsi.device`), the same unit numbers. Disks partitioned under GVP's
-  ROM boot as they are.
+- **Drop-in replacement for GVP's ROM**: swap the chip and switch on. The
+  device name (`gvpscsi.device`) and the unit numbers are the same, and
+  disks partitioned under GVP's ROM boot as they are.
 - **Boots from the RDB**: mounts every partition, loads file systems kept in
   the RDB (PFS3, for example) and boots by boot priority.
 - **Drives up to 2 TB**: TD64 and NSD 64-bit commands, so no direct-SCSI
@@ -20,8 +24,8 @@ accelerators. It replaces GVP's `gvpscsi.device` 4.15 and its EPROM.
   a small CD file system built into the ROM; discs can be changed.
 - **Any buffer works**: memory the board's DMA cannot reach (odd addresses,
   32-bit RAM of an accelerator) goes through the driver's own buffer.
-- **Interrupt driven**: the driver sleeps while a command runs instead of
-  polling the chip.
+- **Interrupt driven**: the firmware's driver sleeps while a command runs
+  instead of polling the chip.
 - **Safe start**: hold the left mouse button at power-on and no hard disk is
   mounted, while the board's processor and memory stay on.
 - **Network adapters on the bus**: a BlueSCSI's DaynaPORT runs next to the
@@ -30,7 +34,7 @@ accelerators. It replaces GVP's `gvpscsi.device` 4.15 and its EPROM.
 - **Standard tools work**: HDToolBox, PFS3 in either mode, the BlueSCSI
   toolbox, mount lists. Small tools for counters, a bus scan and
   benchmarks come with it.
-- All in a 16 KB ROM, for the 68000 upwards. GPL-3.0.
+- All of it in the board's 16 KB ROM, for the 68000 upwards. GPL-3.0.
 
 ## Using it
 
@@ -188,6 +192,9 @@ SCSI devices.
   BlueSCSI's Wi-Fi was roaming; whether that was the reason is not shown.
 
 ## How it works
+
+The firmware has two parts: the driver, `gvpscsi.device`, and the board
+ROM's boot code, which unpacks the driver and mounts the drives.
 
 - **gvpscsi.device**: drives the board's WD33C93 SCSI chip and GVP's DMA
   controller. Each command is one select-and-transfer; the driver sleeps on
