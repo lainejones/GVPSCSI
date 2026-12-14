@@ -28,11 +28,15 @@ the board starts from it as it did from GVP's chip.
   instead of polling the chip.
 - **Safe start**: hold the left mouse button at power-on and no hard disk is
   mounted, while the board's processor and memory stay on.
+- **BlueSCSI and ZuluSCSI**: both work, as hard disks and as CD drives,
+  inside the A530 or on its external 25-pin connector, also together on
+  one bus.
 - **Network adapters on the bus**: a BlueSCSI's DaynaPORT runs next to the
   disks, and the driver waits out a target that stalls.
 - **Synchronous transfers** on request, with parity checking.
-- **Standard tools work**: HDToolBox, PFS3 in either mode, the BlueSCSI
-  toolbox, mount lists. Small tools for counters, a bus scan and
+- **Standard tools work**: HDToolBox, PFS3 in either mode,
+  [SCSIToolbox](https://github.com/lainejones/SCSIToolbox-Amiga), mount
+  lists. Small tools for counters, a bus scan and
   benchmarks come with it.
 - All of it in the board's 16 KB ROM, for the 68000 upwards. GPL-3.0.
 
@@ -86,8 +90,15 @@ The ordinary tools work; nothing GVP-specific is needed.
 - **CD file systems**: OS 3.2's `L:CDFileSystem` from a mount list or
   `DEVS:DOSDrivers/CD0`, with `Device = gvpscsi.device` and the drive's
   unit.
-- **BlueSCSI toolbox** programs, which send vendor commands to list and
-  switch CD images, work.
+- **[SCSIToolbox](https://github.com/lainejones/SCSIToolbox-Amiga)**, our
+  toolbox for the BlueSCSI and ZuluSCSI (CDChanger, SDTransfer), works: its
+  vendor commands to list and switch CD images go through the driver.
+  Tested with CDChanger on the A500's BlueSCSI.
+- **Network**: the BlueSCSI's DaynaPORT adapter runs with our
+  [daynaport-amiga](https://github.com/lainejones/daynaport-amiga) SANA-II
+  driver under [PrismNet](https://github.com/lainejones/PrismNet), our
+  TCP/IP stack. That is the set-up of the test machine; other stacks have
+  not been tried.
 - **GVP's own FaaastPrep and its settings** are not needed. They have not
   been tried with this driver.
 
@@ -141,7 +152,8 @@ both access points at once gives up its Wi-Fi until the next reset.
 
 ### The tools
 
-Shell commands, in `out/` after a build. None is needed for normal use.
+Shell commands, in the `C` drawer of the release archive or in `out/`
+after a build. None is needed for normal use.
 
 | | |
 |---|---|
@@ -158,8 +170,9 @@ Tested in WinUAE (A500 + A530, Kickstart/OS 3.2.3, FFS and
 PFS3) and from an EPROM in a real A530 on an A500, with two SCSI devices:
 
 - **BlueSCSI v2** inside the A530: boots OS 3.2 from PFS3 partitions with its
-  DaynaPORT network adapter on the same bus, reads 64 KB requests at about
-  1.9 MB/s and 256 KB ones at about 2.2 with the network stack stopped
+  DaynaPORT network adapter on the same bus (daynaport-amiga and
+  PrismNet), reads 64 KB requests at about 1.9 MB/s and 256 KB ones at
+  about 2.2 with PrismNet stopped
   (about as fast as GVP's 4.15, see `docs/benchmarks.md`), has booted from
   a CD image with the ROM's built-in CD file system and changed discs.
 - **ZuluSCSI** on the A530's external 25-pin connector, together with the
@@ -183,7 +196,7 @@ SCSI devices.
   stopped after 67 minutes: 13 rounds without a failed command, then the
   disk no longer answered while the machine itself still did. It could not
   be looked at before the power cycle, so the cause is not known. The same
-  loop with the network stack stopped ran 40 rounds (3 h 20 min) clean, but
+  loop with PrismNet stopped ran 40 rounds (3 h 20 min) clean, but
   the BlueSCSI changed access points only 11 times in it. With the BlueSCSI
   bound to one access point this has not been seen.
 - In the tests of 1.0b12 one read ended with error 25: the BlueSCSI did not
@@ -211,7 +224,7 @@ ROM's boot code, which unpacks the driver and mounts the drives.
 - **Odd lengths**: the DMA also moves whole words, so the last byte of an
   odd count never reaches memory. Answers of up to 4096 bytes to anything
   but a block read (INQUIRY, MODE SENSE, vendor commands such as the
-  BlueSCSI toolbox's) are therefore read from the chip byte by byte, with
+  SCSIToolbox's) are therefore read from the chip byte by byte, with
   no DMA. A block read, or a longer answer, of an odd length still loses
   its last byte.
 - **Commands**: CMD_READ/WRITE, TD_FORMAT, the 64-bit TD_* and NSCMD_TD_*
