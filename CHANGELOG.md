@@ -1,5 +1,30 @@
 # Changes
 
+## 1.0 (13.12.2026)
+
+The driver is 1.0b13's; only the version string changed.
+
+- Tested with a second make of device: a ZuluSCSI on the A530's external
+  25-pin connector, with the BlueSCSI inside the A530 on the same bus. As a
+  hard disk: the ROM mounts its partition from the RDB, files written and
+  read back compare, 150,000 `gvhammer` commands without an error,
+  synchronous transfers agreed at 208 ns, offset 12, and compared too. As a
+  CD drive: a 20 MB file read through OS 3.2's CDFileSystem compares, and
+  the machine boots from a CD image with no hard disk present.
+- The stall fix of 1.0b13 is proven on the real board: stalls of a roaming
+  BlueSCSI were waited out with no failed command.
+- Known issue, new: one overnight run under constant roaming stopped after
+  13 clean rounds, cause not found; see the README. Bind a Wi-Fi BlueSCSI
+  to one access point.
+- HDToolBox 47.17 (OS 3.2) checked on the A500: started with
+  `gvpscsi.device` it lists the disks, reads their RDBs and shows the
+  partitions. Nothing was saved from it.
+- README reordered: features, how to use it, what it was tested with, then
+  the details.
+- Burned into the A530 and booted on the A500.
+- Burn image `gvpscsi-27C256.bin`: checksum 00399448. 881 bytes of the ROM
+  are free.
+
 ## 1.0b13 (12.12.2026)
 
 - **The read errors with a network adapter on the bus are explained, and the

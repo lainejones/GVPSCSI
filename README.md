@@ -4,39 +4,190 @@ A new driver and boot ROM for GVP's Series II SCSI controllers: the A530 (A500
 side-car), the A2000 HC+8, and the SCSI part of the G-Force and Combo
 accelerators. It replaces GVP's `gvpscsi.device` 4.15 and its EPROM.
 
-**Status: beta (1.0b13).** Driver and ROM boot are tested in WinUAE (A500 + A530,
-Kickstart/OS 3.2.3, FFS and PFS3) and, since 1.0b5, from an EPROM in a real A530
-on an A500 with a BlueSCSI v2: it boots OS 3.2 from PFS3 partitions with a
-DaynaPORT network adapter on the same bus, and reads 64 KB requests at about
-1.5 MB/s where GVP's 4.15 does 1.4, and it has booted from a CD image with its
-built-in CD file system and changed discs (BlueSCSI images). Synchronous
-transfers are tested there too (`gvsync UNIT=n ON`; the BlueSCSI agrees to
-208 ns, offset 12; reads and writes compared): they work and are no faster
-than the default on an A530, whose DMA is the limit at about 2.1 MB/s, so they
-stay off unless asked for. Still untested on the real board: a real CD-ROM
-drive (only CD images on a BlueSCSI), other SCSI devices.
+**Version 1.0.** It runs from an EPROM in a real A530 on an A500; see
+[Tested with](#tested-with) for what has and has not been tried.
 
-**Fixed in 1.0b13: read errors with a BlueSCSI on Wi-Fi.** Up to 1.0b12 a
-machine with a BlueSCSI DaynaPORT could get read or write errors (error 20)
-and lost packets in bursts lasting hours, with quiet hours in between;
-`gvstat` showed failed commands with 70,001 busy polls each. The cause was
-not the chip or the board: a BlueSCSI whose Wi-Fi keeps changing between two
-access points stands still for a second or so each time, and the driver gave
-a target only about half a second for the status byte it reads by hand after
-a short transfer (every packet poll of a DaynaPORT is one). 1.0b13 waits as
-long there as everywhere else, 10 seconds for a disk. Tested on the A530 with
-the BlueSCSI roaming: seven such stalls in half an hour, all waited out, no
-failed command; `gvstat` 1.5 counts them. No wrong data was seen in any test
-before or after, only failed commands. If your BlueSCSI sits between two
-access points of a mesh, binding it to one of them in the router cures the
-stalls themselves.
+## Features
 
-**Known issue.** In the tests of 1.0b12 one read ended with error 25: the
-BlueSCSI did not answer a selection and then answered the retry with a medium
-error, which the driver passes on. It happened once, at `gvsync PERIOD=2`,
-on a day the BlueSCSI's Wi-Fi was roaming; whether that was the reason is not
-shown.
-## What it does
+- **Drop-in replacement**: one EPROM, the same device name
+  (`gvpscsi.device`), the same unit numbers. Disks partitioned under GVP's
+  ROM boot as they are.
+- **Boots from the RDB**: mounts every partition, loads file systems kept in
+  the RDB (PFS3, for example) and boots by boot priority.
+- **Drives up to 2 TB**: TD64 and NSD 64-bit commands, so no direct-SCSI
+  trick is needed past 4 GB. Direct SCSI (`HD_SCSICMD`) works too.
+- **Boots from CD**: bootable Amiga CDs (CDTV, CD32, AmigaOS 3.2 style) with
+  a small CD file system built into the ROM; discs can be changed.
+- **Any buffer works**: memory the board's DMA cannot reach (odd addresses,
+  32-bit RAM of an accelerator) goes through the driver's own buffer.
+- **Interrupt driven**: the driver sleeps while a command runs instead of
+  polling the chip.
+- **Safe start**: hold the left mouse button at power-on and no hard disk is
+  mounted, while the board's processor and memory stay on.
+- **Network adapters on the bus**: a BlueSCSI's DaynaPORT runs next to the
+  disks, and the driver waits out a target that stalls.
+- **Synchronous transfers** on request, with parity checking.
+- **Standard tools work**: HDToolBox, PFS3 in either mode, the BlueSCSI
+  toolbox, mount lists. Small tools for counters, a bus scan and
+  benchmarks come with it.
+- All in a 16 KB ROM, for the 68000 upwards. GPL-3.0.
+
+## Using it
+
+### What you need
+
+- A GVP Series II SCSI board. Only the A530 has been run on real hardware.
+- A 27C128 or 27C256 EPROM and a programmer.
+- GVP's original chip, kept as the way back.
+
+### Before burning
+
+Nothing on the disk has to change. If you want to see first what the new ROM
+will do with your drive, run `rdbseg` under the old ROM: it reads the RDB as
+the ROM would and lists the partitions and file systems it would load.
+
+### Installing
+
+The board takes a 27C128 (16 KB) or a 27C256: for a 27C256 burn
+`gvpscsi-27C256.bin`, which holds the 16 KB twice. Check the programmer's
+checksum against the one in the release notes before writing.
+
+An A530 has a jumper that turns the whole board off (a switch on the case
+sets it). With it open the A500 runs on its own 68000 without the A530's
+memory, ignores the ROM and goes to the insert-disk screen, whatever is in
+the socket: check it first when a new chip seems dead.
+
+Keep the 4.15 chip. If the new ROM does not boot, hold the left mouse
+button at power-on (the mount is skipped) or put the old chip back.
+
+### Units and device name
+
+The device is `gvpscsi.device`, as under GVP's ROM, so mount lists, tool
+types and network drivers that name it keep working. Unit number = SCSI ID
++ 10 x LUN (ID 0-6, LUN 0-7): unit 3 is ID 3, unit 13 is ID 3 LUN 1.
+
+### HDToolBox and other disk tools
+
+The ordinary tools work; nothing GVP-specific is needed.
+
+- **HDToolBox** (OS 3.x): set the icon's tool type to
+  `SCSI_DEVICE_NAME=gvpscsi.device`, or start it from a Shell:
+  `SYS:Tools/HDToolBox gvpscsi.device`. An icon already set up for the GVP
+  board works unchanged. Tested on the A500 with HDToolBox 47.17 (OS 3.2):
+  it lists the BlueSCSI's three disks, reads their RDBs and shows the
+  partitions. Saving a changed partition table from HDToolBox has not been
+  tried on the real board with 1.0.
+  A network adapter on the bus is listed as "Unknown": leave it alone.
+- **PFS3**: both `PFS\3` (through TD64/NSD) and `PDS\3` (direct SCSI).
+- **CD file systems**: OS 3.2's `L:CDFileSystem` from a mount list or
+  `DEVS:DOSDrivers/CD0`, with `Device = gvpscsi.device` and the drive's
+  unit.
+- **BlueSCSI toolbox** programs, which send vendor commands to list and
+  switch CD images, work.
+- **GVP's own FaaastPrep and its settings** are not needed. They have not
+  been tried with this driver.
+
+### Mount parameters
+
+The driver handles any buffer itself, so no setting is needed for it to
+work. For speed:
+
+- **MaxTransfer**: `0x7FFFFFFF`, or any large value. The driver splits big
+  requests itself (8 MB a command).
+- **Mask**: `0xFFFFFFFE` on an A530 or a 68000 A2000, where all RAM is within
+  the DMA's 16 MB (`0xFFFFFFFF` works too; an odd buffer then goes through
+  the bounce buffer). With an accelerator that has 32-bit RAM above 16 MB,
+  use `0x00FFFFFE`, so the file system keeps transfers where the DMA reaches
+  them instead of every one going through the 32 KB bounce buffer.
+- **BufMemType**: `0` or `1` (any memory) when all RAM is in reach. With
+  32-bit RAM above 16 MB, use memory the DMA reaches for the file system's
+  own buffers: `0x200` (MEMF_24BITDMA, OS 3.x) or `3` (chip).
+
+### Safe start and the boot menu
+
+Hold the left mouse button alone at power-on or reset and
+the ROM mounts nothing for that boot, so the machine starts from floppy
+(or shows the insert-disk screen) even when a hard disk's startup is
+broken. Only the hard disk boot is stopped. The board's processor (the
+A530's 68030) and its memory stay active, so the machine runs at full
+speed with all its RAM; gvpscsi.device is still loaded too, so
+HDToolBox or a mount list reaches the drives. (The A530's own switch
+also gets you to the insert-disk screen, but it turns the whole board
+off: no 68030 and none of its memory, just the A500's 68000.) With both
+buttons held (Kickstart's boot menu) the drives are mounted and listed
+as usual.
+
+### Booting from a CD
+
+With no partition on any hard disk, a bootable Amiga CD in a drive on the
+board boots by itself. With hard disks present, hold both mouse buttons at
+power-on and pick `CD0` in Kickstart's boot menu. Details are under
+[CD boot in detail](#cd-boot-in-detail).
+
+### A BlueSCSI on Wi-Fi
+
+A BlueSCSI whose Wi-Fi
+keeps changing between two access points of a mesh stands still for a second
+or so each time. Up to 1.0b12 that gave read or write errors (error 20) and
+lost packets in bursts lasting hours; since 1.0b13 the driver waits such a
+stall out (10 seconds for a disk) and `gvstat` counts them. No wrong data was
+seen in any test, before or after. The stalls themselves are cured in the
+router: bind the BlueSCSI to one access point. A BlueSCSI that is thrown off
+both access points at once gives up its Wi-Fi until the next reset.
+
+### The tools
+
+Shell commands, in `out/` after a build. None is needed for normal use.
+
+| | |
+|---|---|
+| `gvstat UNIT=n` | the driver's counters: commands, failed commands, time-outs, stalls waited out, how the ROM's mount went |
+| `gvscan` | every SCSI ID as the driver sees it, with the time each step takes |
+| `gvbench DEVICE=gvpscsi.device UNIT=n` | read speed by request size and the CPU left free |
+| `gvsync UNIT=n` with `ON`, `OFF`, `SLOW` or `FAST` | synchronous transfers and the asynchronous pace for one target, until the next reboot |
+| `rdbseg` | what the ROM would do with a drive's RDB |
+| `gvdiag` | the chip and the DMA without the driver, for a board where nothing works |
+
+## Tested with
+
+Tested in WinUAE (A500 + A530, Kickstart/OS 3.2.3, FFS and
+PFS3) and from an EPROM in a real A530 on an A500, with two SCSI devices:
+
+- **BlueSCSI v2** inside the A530: boots OS 3.2 from PFS3 partitions with its
+  DaynaPORT network adapter on the same bus, reads 64 KB requests at about
+  1.9 MB/s and 256 KB ones at about 2.2 with the network stack stopped
+  (about as fast as GVP's 4.15, see `docs/benchmarks.md`), has booted from
+  a CD image with the ROM's built-in CD file system and changed discs.
+- **ZuluSCSI** on the A530's external 25-pin connector, together with the
+  BlueSCSI inside: a hard disk image mounted by the ROM from its RDB (reads,
+  writes and 150,000 test commands compared), a CD image read through OS
+  3.2's CDFileSystem, and a boot from a CD image with no hard disk present.
+- **Synchronous transfers** (`gvsync UNIT=n ON`) with both: they agree to
+  208 ns, offset 12; reads and writes compared. They are no faster than the
+  default on an A530, whose DMA is the limit at about 2.1 MB/s, so they stay
+  off unless asked for.
+
+Not tested: a real CD-ROM drive (only CD images on a BlueSCSI and a
+ZuluSCSI), the AmigaOS 3.2 install CD itself, the A2000 HC+8 and the G-Force
+and Combo boards (the code handles them; nobody has run it there), other
+SCSI devices.
+
+## Known issues
+
+- One overnight test with the BlueSCSI roaming all the time (30 to 100
+  changes an hour, a benchmark looping on a disk, the network running)
+  stopped after 67 minutes: 13 rounds without a failed command, then the
+  disk no longer answered while the machine itself still did. It could not
+  be looked at before the power cycle, so the cause is not known. The same
+  loop with the network stack stopped ran 40 rounds (3 h 20 min) clean, but
+  the BlueSCSI changed access points only 11 times in it. With the BlueSCSI
+  bound to one access point this has not been seen.
+- In the tests of 1.0b12 one read ended with error 25: the BlueSCSI did not
+  answer a selection and then answered the retry with a medium error, which
+  the driver passes on. It happened once, at `gvsync PERIOD=2`, on a day the
+  BlueSCSI's Wi-Fi was roaming; whether that was the reason is not shown.
+
+## How it works
 
 - **gvpscsi.device**: drives the board's WD33C93 SCSI chip and GVP's DMA
   controller. Each command is one select-and-transfer; the driver sleeps on
@@ -69,19 +220,6 @@ shown.
   PFS3 boot partition works without a file system in Kickstart. A drive
   that is still spinning up is started and waited for (about 10 s). An RDB
   with "last disk" set ends the scan, so empty ids after it cost no time.
-- **Safe start**: hold the left mouse button alone at power-on or reset and
-  the ROM mounts nothing for that boot, so the machine starts from floppy
-  (or shows the insert-disk screen) even when a hard disk's startup is
-  broken. Only the hard disk boot is stopped. The board's processor (the
-  A530's 68030) and its memory stay active, so the machine runs at full
-  speed with all its RAM; gvpscsi.device is still loaded too, so
-  HDToolBox or a mount list reaches the drives. (The A530's own switch
-  also gets you to the insert-disk screen, but it turns the whole board
-  off: no 68030 and none of its memory, just the A500's 68000.) With both
-  buttons held (Kickstart's boot menu) the drives are mounted and listed
-  as usual.
-
-Unit number = SCSI ID + 10 x LUN (ID 0-6, LUN 0-7).
 
 ## Drives over 4 GB, and direct SCSI
 
@@ -108,7 +246,7 @@ be deaf for a moment (after a bus reset, or while its Wi-Fi joins), and
 without that the file system gets a selection time-out at once (PFS3's
 "Error 172", seen on the A500 under 4.15 as well).
 
-## Booting from a CD
+## CD boot in detail
 
 The ROM puts a CD-ROM drive on the boot list as `CD0` (`CD1`, ...) when the
 disc in it is a bootable Amiga CD: the System ID of its ISO 9660 volume
@@ -154,7 +292,9 @@ cdmount`, `GVP cdboot`) and with the built-in file system (`GVP cdfs`: a
 real 280 MB disc listed, files copied and compared, discs swapped with
 WinUAE's `uae-configuration cdimage0 ...`; `GVP cdonly`: boots an image
 from `tools/mkiso.py`). On a real A530 the same image booted from a
-BlueSCSI's CD drive (1.0b8). Not yet with a real drive or the OS 3.2 CD.
+BlueSCSI's CD drive (1.0b8) and, with no hard disk present, from a
+ZuluSCSI's on the external connector (1.0b13). Not yet with a real drive or
+the OS 3.2 CD.
 
 ## The pace of asynchronous transfers
 
@@ -183,7 +323,7 @@ a BlueSCSI v2, 3 or 2 cycles read 256 KB requests 3 to 10% faster than 4
 and smaller requests no faster, and one read at 2 failed (see the known
 issues), so disks stay at 4.
 
-## Synchronous transfers (experimental)
+## Synchronous transfers
 
 Every target starts asynchronous, as GVP's 4.15 has it. `gvsync` asks one
 target for synchronous transfers, until the next reboot:
@@ -213,10 +353,12 @@ termination costs speed instead of corrupting a file. `gvsync` then says
 "a parity error: back to asynchronous". A tape is not sent the command
 again: the driver reports the error instead.
 
-Tested in WinUAE only, where the emulated drives do not answer SDTR: the
-request and the fallback work, the synchronous transfers themselves have
-not run anywhere yet. Try it on a scratch disk first; on the original
-WD33C93 (not A) a smaller offset may be needed.
+Tested on a real A530 with a BlueSCSI v2 and a ZuluSCSI: both agree to
+208 ns, offset 12; files written and read back compared, the test patterns
+of `gvhammer` without an error. In WinUAE the emulated drives do not answer
+SDTR, so only the request and the fallback run there. The parity path has
+not been exercised (no fault to provoke it). Try it on a scratch disk
+first; on the original WD33C93 (not A) a smaller offset may be needed.
 
 ## Files
 
@@ -256,36 +398,6 @@ PATH=/opt/amiga/bin:$PATH make
 (it does not fit the ROM: for a disk-loaded driver only).
 Everything is built for the 68000: the A530 is an A500 board, and the HC+8
 sits in 68000 A2000s too.
-
-## Burning the ROM
-
-The board takes a 27C128 (16 KB) or a 27C256: for a 27C256 burn
-`gvpscsi-27C256.bin`, which holds the 16 KB twice. Check the programmer's
-checksum against the one in the release notes before writing.
-
-An A530 has a jumper that turns the whole board off (a switch on the case
-sets it). With it open the A500 runs on its own 68000 without the A530's
-memory, ignores the ROM and goes to the insert-disk screen, whatever is in
-the socket: check it first when a new chip seems dead.
-
-Keep the 4.15 chip. If the new ROM does not boot, hold the left mouse
-button at power-on (the mount is skipped) or put the old chip back.
-
-## Mount parameters
-
-The driver handles any buffer itself, so no setting is needed for it to
-work. For speed:
-
-- **MaxTransfer**: `0x7FFFFFFF`, or any large value. The driver splits big
-  requests itself (8 MB a command).
-- **Mask**: `0xFFFFFFFE` on an A530 or a 68000 A2000, where all RAM is within
-  the DMA's 16 MB (`0xFFFFFFFF` works too; an odd buffer then goes through
-  the bounce buffer). With an accelerator that has 32-bit RAM above 16 MB,
-  use `0x00FFFFFE`, so the file system keeps transfers where the DMA reaches
-  them instead of every one going through the 32 KB bounce buffer.
-- **BufMemType**: `0` or `1` (any memory) when all RAM is in reach. With
-  32-bit RAM above 16 MB, use memory the DMA reaches for the file system's
-  own buffers: `0x200` (MEMF_24BITDMA, OS 3.x) or `3` (chip).
 
 ## Licence
 
