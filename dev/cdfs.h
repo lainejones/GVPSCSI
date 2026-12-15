@@ -3,6 +3,12 @@
  * Kickstart, none in an RDB). Part of GVPSCSI, included by gvp.c.
  * GPL-3.0-only, see LICENSE.
  *
+ * Written after reading cdfs.c of fboldog's mtec-mastercard
+ * (https://github.com/fboldog/mtec-mastercard), and close to it in design
+ * and data structures. That one is based on ODFileSystem
+ * (https://github.com/reinauer/ODFileSystem, Copyright (c) 2026 Stefan
+ * Reinauer, BSD-2-Clause, see LICENSE.ODFileSystem).
+ *
  * Enough to boot from a CD and to read it: plain ISO 9660 names (the ";1"
  * and a trailing "." dropped, compared without case), directories, files
  * and their dates. No Rock Ridge, no Joliet, no audio, nothing written.

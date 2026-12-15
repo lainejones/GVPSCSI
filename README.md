@@ -5,8 +5,9 @@ the A2000 HC+8, and the SCSI part of the G-Force and Combo accelerators.
 
 It is one EPROM that replaces GVP's own (version 4.15). Nothing is installed
 on the disk: the ROM holds the boot code, the SCSI driver
-(`gvpscsi.device`) and a small CD file system, written from scratch, and
-the board starts from it as it did from GVP's chip.
+(`gvpscsi.device`) and a small CD file system, and the board starts from it
+as it did from GVP's chip. None of it is GVP's code. The CD file system
+follows fboldog's for the M-Tec MasterCard; see [Credits](#credits).
 
 **Version 1.0.** It runs from an EPROM in a real A530 on an A500; see
 [Tested with](#tested-with) for what has and has not been tried.
@@ -276,7 +277,8 @@ discs.
 Nothing else is needed: the ROM has a small CD file system of its own
 (`dev/cdfs.h`). It reads plain ISO 9660 - names as they are on the disc,
 without case, directories, files, dates - which is enough to boot a CD
-and copy from it. It has no Rock Ridge, no Joliet and no audio.
+and copy from it. It has no Rock Ridge, no Joliet and no audio. Its design
+follows the one in fboldog's mtec-mastercard; see [Credits](#credits).
 
 Discs can be changed (a real drive, or a BlueSCSI told to switch images):
 the drive is asked every two seconds, the new disc is mounted and
@@ -418,6 +420,22 @@ PATH=/opt/amiga/bin:$PATH make
 (it does not fit the ROM: for a disk-loaded driver only).
 Everything is built for the 68000: the A530 is an A500 board, and the HC+8
 sits in 68000 A2000s too.
+
+## Credits
+
+- **[mtec-mastercard](https://github.com/fboldog/mtec-mastercard)** by
+  fboldog, a driver and boot ROM for the M-Tec T1230's SCSI option. The CD
+  file system here (`dev/cdfs.h`) was written after reading that project's
+  `cdfs.c` and follows its design closely, data structures included. Several
+  ideas for the ROM came from it too: booting from CD, storing the driver
+  packed and checking every build against a model of the unpacker, waiting
+  for a drive that is still spinning up, and stopping the scan at a "last
+  disk".
+- **[ODFileSystem](https://github.com/reinauer/ODFileSystem)** by Stefan
+  Reinauer (BSD-2-Clause), which mtec-mastercard's CD file system is based
+  on. Its licence is in `LICENSE.ODFileSystem`.
+- **[A4091 software](https://github.com/A4091/a4091-software)**, which
+  mtec-mastercard's CD boot is based on.
 
 ## Licence
 

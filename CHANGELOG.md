@@ -1,5 +1,13 @@
 # Changes
 
+## Documentation, after 1.0 (15.12.2026)
+
+- **Credits added, and a wrong claim taken out.** The README said the CD file
+  system was written from scratch. It was written after reading the one in
+  fboldog's mtec-mastercard, which is based on ODFileSystem, and follows its
+  design closely. The README and `dev/cdfs.h` now say so, and
+  `LICENSE.ODFileSystem` is included. The ROM is unchanged.
+
 ## 1.0 (13.12.2026)
 
 The driver is 1.0b13's; only the version string changed.
