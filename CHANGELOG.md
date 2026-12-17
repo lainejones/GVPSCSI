@@ -1,5 +1,25 @@
 # Changes
 
+## 1.0.1 (17.12.2026)
+
+- **A network adapter on the bus lost most packets of an odd length.** The
+  adapter's driver asks for up to 32 KB and gets what packets there are;
+  a read that long went through the board's DMA, which moves whole words,
+  so the last byte of an odd count never reached memory and the packet with
+  it was thrown away. Seen on an A500 with an A530 and a BlueSCSI: pings
+  giving odd-sized frames over 60 bytes were answered about 1 time in 10,
+  even-sized ones nearly always. Everything a network adapter (SCSI type 3)
+  sends is now read byte by byte, at any length.
+- Such a read gives up when no byte has come for about 5 s, not 5 s after
+  its start.
+- Tested in WinUAE: 352 reads of 4095 to 60000 bytes, odd and even lengths
+  and addresses, compared (`test/exp/handread.c`, with a driver built to
+  treat every unit as a network adapter), and the disk tests with the normal
+  build. WinUAE's DMA does not lose the odd byte, so the cure itself is not
+  yet proven on a real board.
+- Burn image `gvpscsi-27C256.bin`: checksum 0039252A. 832 bytes of the ROM
+  are free.
+
 ## Documentation, after 1.0 (15.12.2026)
 
 - **Credits added, and a wrong claim taken out.** The README said the CD file

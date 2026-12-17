@@ -651,8 +651,8 @@ static void abort_target(void)
 }
 
 /* data in without the DMA: after a TRANSFER INFO the chip's bytes are read
- * one by one until its interrupt (which is left for wait_int), about 5 s at
- * most; the number kept. The board's DMA moves words: of an odd count the
+ * one by one until its interrupt (which is left for wait_int), or until
+ * none has come for about 5 s; the number kept. The board's DMA moves words: of an odd count the
  * last byte never reaches memory (seen on an A530: a 1-byte answer came
  * back as none) */
 static ULONG pio_in(UBYTE *p, ULONG room)
@@ -663,6 +663,7 @@ static ULONG pio_in(UBYTE *p, ULONG room)
         if (a & ASR_DBR) {
             a = wd_r(WD_DATA);
             if (room) { *p++ = a; room--; }
+            n = 2000000;
         }
     return p - q;
 }
@@ -750,8 +751,18 @@ static int run_cmd(int id, int lun, const UBYTE *cdb, int cdblen,
 
     /* a small answer that is no block read (the count may be odd, or the
      * target may send an odd part of it) is read by hand, into any buffer:
-     * with a count of 0 the chip stops at the data phase, as Linux has it */
-    int pio = !out && len && len <= 4096 && (cdb[0] & 0x1f) != 0x08 && !syncreg[id];
+     * with a count of 0 the chip stops at the data phase, as Linux has it.
+     * A network adapter (type 3) is always read so: its driver asks for up
+     * to 32 KB and gets whatever packets there are, every second time an
+     * odd count. With the DMA the last byte was lost and the packet with
+     * it: an A500 got 1 in 10 of the odd-sized ones (1.0) */
+    struct GVUnit *u = units[id + 10 * lun];
+#ifdef TEST_NET                        /* test/exp/handread.c: every unit counts as one */
+    int net = u != NULL;
+#else
+    int net = u && u->devtype == 3;
+#endif
+    int pio = !out && len && !syncreg[id] && (net || (len <= 4096 && (cdb[0] & 0x1f) != 0x08));
 
     *actual = 0;
     chip_take();

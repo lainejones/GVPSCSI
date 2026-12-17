@@ -226,8 +226,11 @@ ROM's boot code, which unpacks the driver and mounts the drives.
   odd count never reaches memory. Answers of up to 4096 bytes to anything
   but a block read (INQUIRY, MODE SENSE, vendor commands such as the
   SCSIToolbox's) are therefore read from the chip byte by byte, with
-  no DMA. A block read, or a longer answer, of an odd length still loses
-  its last byte.
+  no DMA. Everything a network adapter (SCSI type 3) sends is read that way
+  too, whatever the length: its packets have odd lengths as often as even
+  ones. A block read, or a longer answer from another device, of an odd
+  length still loses its last byte, and so does any odd answer from a
+  target set to synchronous transfers with `gvsync`.
 - **Commands**: CMD_READ/WRITE, TD_FORMAT, the 64-bit TD_* and NSCMD_TD_*
   commands, HD_SCSICMD (direct SCSI, including PFS3's PDS mode and
   HDToolBox), TD_GETGEOMETRY, NSCMD_DEVICEQUERY, change interrupts, eject,
