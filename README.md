@@ -278,13 +278,14 @@ descriptor is `CDTV` or `AMIGA BOOT`, as on CDTV, CD32 and AmigaOS 3.2
 discs.
 
 Nothing else is needed: the ROM has a small CD file system of its own
-(`dev/cdfs.h`). It reads plain ISO 9660 - names as they are on the disc,
+(`romcdfs/cdfs.c`). It reads plain ISO 9660 - names as they are on the disc,
 without case, directories, files, dates - which is enough to boot a CD
-and copy from it. It has no Rock Ridge, no Joliet and no audio. Its design
-follows the one in fboldog's mtec-mastercard; see [Credits](#credits).
+and copy from it. It has no Rock Ridge, no Joliet and no audio. It is
+[romcdfs](https://github.com/lainejones/romcdfs), shared with fboldog's
+mtec-mastercard; see [Credits](#credits).
 
 Discs can be changed (a real drive, or a BlueSCSI told to switch images):
-the drive is asked every two seconds, the new disc is mounted and
+the drive is asked every second, the new disc is mounted and
 Workbench shows it. A disc that still has locks or open files stays on the
 list as a volume that is not mounted, and they work again when the same
 disc is back in.
@@ -390,7 +391,7 @@ first; on the original WD33C93 (not A) a smaller offset may be needed.
 | | |
 |---|---|
 | `dev/gvp.c`, `dev/start.S` | the driver |
-| `dev/cdfs.h` | the small read-only ISO 9660 file system for the ROM's CD boot |
+| `romcdfs/` | the small read-only ISO 9660 file system for the ROM's CD boot: a git submodule, [romcdfs](https://github.com/lainejones/romcdfs) (BSD-2-Clause). `dev/cdfs_host.h` is this driver's side of it |
 | `dev/rdbmountcore.h` | RDB reading, hunk loading and mounting, shared by the ROM and the tools |
 | `rom/diag.S` | the board ROM's DiagArea: unpacker and loader (one segment, a relocation table of a byte an entry) |
 | `tools/mkrom.py` | puts the DiagArea and the packed driver together as `gvpscsi.rom` (16 KB) and `gvpscsi-27C256.bin` (the 16 KB twice, for a 27C256) |
@@ -412,6 +413,9 @@ first; on the original WD33C93 (not A) a smaller offset may be needed.
 
 ## Building
 
+The CD file system is a git submodule: clone with `--recurse-submodules`,
+or run `git submodule update --init` afterwards.
+
 Under WSL with amiga-gcc (Bebbo):
 
 ```
@@ -428,8 +432,8 @@ sits in 68000 A2000s too.
 
 - **[mtec-mastercard](https://github.com/fboldog/mtec-mastercard)** by
   fboldog, a driver and boot ROM for the M-Tec T1230's SCSI option. The CD
-  file system here (`dev/cdfs.h`) was written after reading that project's
-  `cdfs.c` and follows its design closely, data structures included. Several
+  file system here is that project's `cdfs.c`, kept with fboldog as
+  [romcdfs](https://github.com/lainejones/romcdfs) for both projects. Several
   ideas for the ROM came from it too: booting from CD, storing the driver
   packed and checking every build against a model of the unpacker, waiting
   for a drive that is still spinning up, and stopping the scan at a "last

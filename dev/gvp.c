@@ -1892,14 +1892,14 @@ static int starts(const UBYTE *p, const char *s)
     return 1;
 }
 
-#include "cdfs.h"
+#include "../romcdfs/cdfs.c"
 
 /* The ROM's mount, a CD-ROM drive: a boot node (CD0, CD1, ...) when the
  * disc in it is a bootable Amiga one - the System ID of its ISO 9660
  * primary volume descriptor is "CDTV" or "AMIGA BOOT", as on CDTV, CD32 and
  * AmigaOS 3.2 discs. Its file system is the one Kickstart has for 'CD01',
  * or the CDFileSystem an RDB of a drive on this board carries, or else the
- * small one in here (cdfs.h). Any
+ * small one in here (romcdfs/cdfs.c). Any
  * other disc is left to the system's own CD0. The node is as OS 3.2's
  * DOSDrivers/CD0, with boot priority -1: a hard disk partition (0 as a
  * rule) boots first, the CD when there is none, or when it is picked in
@@ -1944,15 +1944,7 @@ static void rom_cd(struct ExpansionBase *ExpansionBase, struct GVUnit *un, int n
     else {
         /* ours: a segment that is one jump into the driver, for every drive */
         static BPTR seg;
-        if (!seg) {
-            ULONG *m = AllocMem(16, MEMF_PUBLIC | MEMF_CLEAR);
-            if (!m) return;
-            m[0] = 16;                                  /* the segment's size, then the next one: none */
-            *(UWORD *)(m + 2) = 0x4ef9;                 /* jmp cdfs_main */
-            *(ULONG *)((UBYTE *)m + 10) = (ULONG)cdfs_main;
-            CacheClearU();
-            seg = MKBADDR(m + 1);
-        }
+        if (!seg) seg = cdfs_seglist();
         dn->dn_SegList = seg;
         dn->dn_GlobalVec = -1;
         dn->dn_StackSize = 8192;

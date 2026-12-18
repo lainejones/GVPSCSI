@@ -7,10 +7,10 @@ OUT     = out
 all: $(OUT)/gvpscsi.device $(OUT)/gvbench $(OUT)/gvstat $(OUT)/resmods $(OUT)/segtest $(OUT)/gvpscsi.rom $(OUT)/rdbseg $(OUT)/gvsync $(OUT)/gvdiag $(OUT)/gvscan $(OUT)/gvds $(OUT)/romdump $(OUT)/shortxfer $(OUT)/gvhammer
 
 # 68000: the A530 is an A500 board, the HC+8 sits in 68000 A2000s too
-$(OUT)/gvpscsi.device: dev/start.S dev/gvp.c dev/rdbmountcore.h dev/cdfs.h
+$(OUT)/gvpscsi.device: dev/start.S dev/gvp.c dev/rdbmountcore.h dev/cdfs_host.h romcdfs/cdfs.c
 	@mkdir -p $(OUT)
 # -msmall-code (16-bit PC-relative calls) and -fno-tree-ch: about 200 bytes less in the packed ROM
-	$(CC) $(CFLAGS) -msmall-code -fno-tree-ch -ffreestanding -fno-builtin -nostartfiles -nostdlib -s -o $@ dev/start.S dev/gvp.c -L/opt/amiga/m68k-amigaos/libnix/lib -lnix13 -lgcc
+	$(CC) $(CFLAGS) -msmall-code -fno-tree-ch -ffreestanding -fno-builtin -nostartfiles -nostdlib -Idev -s -o $@ dev/start.S dev/gvp.c -L/opt/amiga/m68k-amigaos/libnix/lib -lnix13 -lgcc
 	@ls -l $@
 
 clean:

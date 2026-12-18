@@ -17,7 +17,27 @@
   treat every unit as a network adapter), and the disk tests with the normal
   build. WinUAE's DMA does not lose the odd byte, so the cure itself is not
   yet proven on a real board.
-- Burn image `gvpscsi-27C256.bin`: checksum 0039252A. 832 bytes of the ROM
+- **The CD file system is now [romcdfs](https://github.com/lainejones/romcdfs)**,
+  shared with fboldog's mtec-mastercard and based on its `cdfs.c`; it is a
+  git submodule (`romcdfs/`, BSD-2-Clause) and replaces `dev/cdfs.h`. It
+  cures three faults of 1.0, all with CDs read through the ROM's own file
+  system:
+  - a disc taken out while a file on it was open: reading that file looked
+    like its end, so a copy could come out short without an error. It is
+    an error now, and the file reads on when the disc is back.
+  - after two disc changes with files or locks held on both discs, a volume
+    could be taken off the list while still in use.
+  - a refused write returned 0, not -1.
+
+  Also new with it: names with accented letters are found without regard to
+  case, "associated" files (Mac resource forks) are not listed, files show
+  the `a` protection bit, and the drive is asked for a disc change every
+  second (was two).
+- Tested in WinUAE (68030): `romcdfs/test/cdfstest` with three test discs,
+  30 of 30 checks, disc changes included (1.0's file system: 27 of 30);
+  three files copied from a 280 MB CD compared with the image; boot from a
+  CD; the disk tests as before. Not yet tried on a real board.
+- Burn image `gvpscsi-27C256.bin`: checksum 00388CC4. 713 bytes of the ROM
   are free.
 
 ## Documentation, after 1.0 (15.12.2026)
