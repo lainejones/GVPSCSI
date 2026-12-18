@@ -1,9 +1,31 @@
 # Changes
 
-## After 1.0.1 (18.12.2026)
+## 1.0.2 (18.12.2026)
 
-- romcdfs 1.1 (was 1.0): it includes a system header itself. The ROM is
-  unchanged, byte for byte.
+- **A CD picked in Kickstart 3.2's boot menu booted the hard disk.** That
+  menu restarts the machine when Boot is clicked and takes up the picked
+  device, by name, on the next start; by then the buttons were no longer
+  held and the ROM made no `CD0`. Seen on an A500 with an A530. The ROM now
+  leaves a note when it makes `CD0` for the menu (a resident tag that does
+  nothing, kept by exec over the reset), makes `CD0` once more on the next
+  start and takes the note away again.
+- The mouse buttons are looked at a second time, right before Kickstart's
+  boot menu module runs (the ROM links a small module of its own in front
+  of and behind "bootmenu" in exec's list). Before, they had to be down at
+  the one moment the ROM mounted the drives, and the menu then came up
+  without `CD0`.
+- Tested in WinUAE (A530, Kickstart 47.115, config `GVP cdmenu`): both
+  buttons held, `CD0` picked in the menu, the CD boots. With a choice
+  stored the way the menu stores it (`test/exp/kicknote`): `CD0` boots the
+  CD, `DH0` boots the disk and exec's kick lists are empty afterwards. A
+  normal start has no `CD0` and no note; a CD with no hard disk boots as
+  before; Kickstart 3.1 starts.
+- On the real board (A500, A530, Kickstart 47.115, BlueSCSI with three hard
+  disk partitions and a CD image): `CD0` picked in the boot menu boots the
+  CD; after a reset the hard disk boots as usual, without a `CD0` from the
+  ROM and with exec's kick lists empty.
+- romcdfs 1.1 (was 1.0): it includes a system header itself; no change in
+  the code built from it.
 
 ## 1.0.1 (17.12.2026)
 

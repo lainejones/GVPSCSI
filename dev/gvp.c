@@ -25,6 +25,7 @@
 #include <exec/errors.h>
 #include <exec/memory.h>
 #include <exec/execbase.h>
+#include <exec/resident.h>
 #include <exec/tasks.h>
 #include <exec/semaphores.h>
 #include <exec/interrupts.h>
@@ -1952,10 +1953,179 @@ static void rom_cd(struct ExpansionBase *ExpansionBase, struct GVUnit *un, int n
     if (AddBootNode(-1, ADNF_STARTPROC, dn, NULL)) stats.rommounted++;
 }
 
+/* Kickstart 3.2's boot menu restarts the machine when "Boot" is clicked and
+ * takes the picked boot device up after that restart (seen in an emulator,
+ * and on an A500: 1.0.1's CD0 was gone by then, the right button no longer
+ * being held, and the hard disk booted). So a CD0 made for the menu leaves
+ * a note for the next start: a resident tag that does nothing, kept by exec
+ * over the reset like any KickTag. The next start finds it, makes CD0 once
+ * more and takes the note away again, so a later start is as usual. */
+struct CdNote {
+    struct MemList ml;                  /* one entry: this block */
+    struct Resident rt;
+    ULONG tags[2];
+    char name[12];
+};
+static const char cdnote_name[] = "gvpscsi.cd0";
+
+static void cdnote_leave(void)
+{
+    /* MEMF_KICK: memory exec has again right after a reset; from the top,
+     * as low chip memory is used by exec itself before it gets to the tags
+     * (a note at $1020 hung the restart) */
+    struct CdNote *n = AllocMem(sizeof(*n), MEMF_KICK | MEMF_REVERSE | MEMF_CLEAR);
+    int k;
+    if (!n) return;
+    for (k = 0; k < (int)sizeof(cdnote_name); k++) n->name[k] = cdnote_name[k];
+    n->ml.ml_NumEntries = 1;
+    n->ml.ml_ME[0].me_Addr = n;
+    n->ml.ml_ME[0].me_Length = sizeof(*n);
+    n->rt.rt_MatchWord = RTC_MATCHWORD;
+    n->rt.rt_MatchTag = &n->rt;
+    n->rt.rt_EndSkip = &n->rt + 1;
+    n->rt.rt_Name = n->name;
+    n->rt.rt_IdString = n->name;
+    n->tags[0] = (ULONG)&n->rt;
+    Forbid();
+    n->ml.ml_Node.ln_Succ = SysBase->KickMemPtr;
+    if (SysBase->KickTagPtr) n->tags[1] = (ULONG)SysBase->KickTagPtr | 0x80000000UL;
+    SysBase->KickMemPtr = n;
+    SysBase->KickTagPtr = n->tags;
+    SysBase->KickCheckSum = (APTR)SumKickData();
+    Permit();
+}
+
+/* The note is taken off exec's lists when it is the first one there. On
+ * the start after the menu it is not yet: the menu's own tag is on top of
+ * it until "bootmenu" has run, so this is tried again after that (cd_late) */
+static struct CdNote *notep;
+
+static void cdnote_unlink(void)
+{
+    struct CdNote *n = notep;
+    Forbid();
+    if (n && SysBase->KickMemPtr == (APTR)n && SysBase->KickTagPtr == (APTR)n->tags) {
+        SysBase->KickMemPtr = n->ml.ml_Node.ln_Succ;
+        SysBase->KickTagPtr = (APTR)(n->tags[1] & 0x7fffffffUL);
+        SysBase->KickCheckSum = (APTR)SumKickData();
+        notep = NULL;
+        /* the block stays allocated for this start: exec's list of residents
+         * still points into it */
+    }
+    Permit();
+}
+
+/* 1 = the start before this one left the note */
+static int cdnote_take(void)
+{
+    struct Resident *rt = FindResident((STRPTR)cdnote_name);
+    if (!rt) return 0;
+    notep = (struct CdNote *)((UBYTE *)rt - sizeof(struct MemList));
+    cdnote_unlink();
+    return 1;
+}
+
+static struct ConfigDev *rom_cdv;       /* the board the ROM mounted from */
+static UBYTE rom_cdmask;                /* ids of CD-ROM drives not looked at for a CD0 yet */
+
+/* 3.2's AddBootNode leaves the node with ln_Type 0, ADNF_STARTPROC in
+ * bn_Flags and the partition's name in ln_Name, and strap passes it over;
+ * GVP's 4.15 (and strap's own floppy nodes) carry NT_BOOTNODE, no flags and
+ * the board's ConfigDev. Ours get the same */
+static void rom_fixnodes(struct ExpansionBase *ExpansionBase)
+{
+    struct BootNode *bn;
+    Forbid();
+    for (bn = (struct BootNode *)ExpansionBase->MountList.lh_Head; bn->bn_Node.ln_Succ;
+         bn = (struct BootNode *)bn->bn_Node.ln_Succ) {
+        struct DeviceNode *dn = (struct DeviceNode *)bn->bn_DeviceNode;
+        struct FileSysStartupMsg *f = dn && (ULONG)dn->dn_Startup > 0x1000 ? (struct FileSysStartupMsg *)BADDR(dn->dn_Startup) : NULL;
+        const UBYTE *nm = f ? (const UBYTE *)BADDR(f->fssm_Device) : NULL;
+        int k, same = nm && (nm[0] == 14 || nm[0] == 15);     /* MakeDosNode's copy counts the NUL */
+        for (k = 0; same && k < 14; k++) if (nm[1 + k] != gv_devname[k]) same = 0;
+        if (!same) continue;
+        bn->bn_Node.ln_Type = NT_BOOTNODE;
+        bn->bn_Node.ln_Name = (char *)rom_cdv;
+        bn->bn_Flags = 0;
+    }
+    Permit();
+}
+
+/* CD0.. for the CD-ROM drives with a bootable disc; with "leave" also the
+ * note for the start after the boot menu's */
+static void rom_cds(struct ExpansionBase *ExpansionBase, int leave)
+{
+    ULONG had = stats.rommounted;
+    int id, n = 0;
+    for (id = 0; id <= 6; id++)
+        if (rom_cdmask & (1 << id)) rom_cd(ExpansionBase, units[id], n++);
+    rom_cdmask = 0;
+    if (leave && stats.rommounted != had) cdnote_leave();
+}
+
+/* The right button is looked at once, when this ROM is called: early, and
+ * easy to miss (an A500 showed the menu without CD0 that way, twice). So
+ * Kickstart's "bootmenu" gets company in exec's list of modules still to
+ * be started: this, right before it and right after it. Before: both
+ * buttons held now mean the menu is about to open, and CD0 is made for it
+ * if it was not. After (the menu was not wanted, or its restart is done):
+ * the note is taken off. */
+static struct {
+    struct Resident rt;
+    ULONG arr[4];
+} late;
+static UBYTE late_n;
+
+static void cd_late(void)
+{
+    struct ExpansionBase *ExpansionBase;
+    if (late_n++) { cdnote_unlink(); return; }
+    if (!rom_cdmask) return;
+    *(volatile UWORD *)0xDFF034UL = 0xff00;
+    spin(250);
+#ifndef CDLATE_TEST                     /* test build: as if both buttons were held, on a start without a note */
+    if ((*(volatile UBYTE *)0xBFE001UL & 0x40) || (*(volatile UWORD *)0xDFF016UL & 0x0400)) return;
+#else
+    if (notep) return;
+#endif
+    if (!(ExpansionBase = (struct ExpansionBase *)OpenLibrary((STRPTR)"expansion.library", 36))) return;
+    romboot = 1;
+    rom_cds(ExpansionBase, 1);
+    rom_fixnodes(ExpansionBase);
+    romboot = 0;
+    memset(absent_at, 0, sizeof(absent_at));
+    CloseLibrary((struct Library *)ExpansionBase);
+}
+
+static void late_hook(void)
+{
+    struct Resident *bm = FindResident((STRPTR)"bootmenu");
+    ULONG *p = (ULONG *)SysBase->ResModules, v;
+    if (!bm) return;
+    late.rt.rt_MatchWord = RTC_MATCHWORD;
+    late.rt.rt_MatchTag = &late.rt;
+    late.rt.rt_EndSkip = &late + 1;
+    late.rt.rt_Flags = RTF_COLDSTART;
+    late.rt.rt_Pri = -50;
+    late.rt.rt_Name = (char *)cdnote_name + 8;
+    late.rt.rt_Init = (APTR)cd_late;
+    while ((v = *p)) {
+        if (v & 0x80000000UL) { p = (ULONG *)(v & 0x7fffffffUL); continue; }
+        if (v == (ULONG)bm) {
+            late.arr[0] = late.arr[2] = (ULONG)&late.rt;
+            late.arr[1] = v;
+            late.arr[3] = (ULONG)(p + 1) | 0x80000000UL;
+            *p = (ULONG)late.arr | 0x80000000UL;
+            return;
+        }
+        p++;
+    }
+}
+
 static void gv_rommount(struct ConfigDev *cd)
 {
     struct ExpansionBase *ExpansionBase;
-    int id, last = 0, cds = 0, ncd = 0, rmb;
+    int id, last = 0, rmb, note;
     /* called for every Series II board with this ROM (rom/diag.S): the first
      * one whose chip answers is mounted, the rest find that done */
     if (board_ready) return;
@@ -1969,7 +2139,12 @@ static void gv_rommount(struct ConfigDev *cd)
     spin(250);
     rmb = !(*(volatile UWORD *)0xDFF016UL & 0x0400);
     if (!(*(volatile UBYTE *)0xBFE001UL & 0x40) && !rmb) { stats.romstep = 9; return; }
+    note = cdnote_take();
+#ifdef CDNOTE_TEST                      /* test build: the first start is one with the button held */
+    rmb = !note;
+#endif
     romboot = 1;
+    rom_cdv = cd;
     stats.romstep = 1;
     if (!bounce) bounce = AllocMem(BOUNCE_ALLOC, MEMF_24BITDMA | MEMF_PUBLIC);
     if (bounce) stats.romstep = 2;
@@ -1988,7 +2163,7 @@ static void gv_rommount(struct ConfigDev *cd)
             p.io_Offset = id;
             probe(&p);                                  /* the unit stays, for the opens to come */
             if (!(un = p.io_Data)) continue;
-            if (un->devtype == 5) { cds |= 1 << id; continue; }
+            if (un->devtype == 5) { rom_cdmask |= 1 << id; continue; }
             if (last || !dev_is_disk(un->devtype)) continue;    /* no RDB to look for on a network adapter */
             rom_rdbflags = 0;
             r = rm_mount_unit(SysBase, NULL, ExpansionBase, gv_devname, id, FALSE, NULL);
@@ -1997,34 +2172,14 @@ static void gv_rommount(struct ConfigDev *cd)
         }
         /* the CD-ROM drives, once every RDB's file systems are loaded: when
          * no partition was found (a blank machine: the install case), or
-         * for the boot menu. With partitions and no button the system on
+         * for the boot menu, and then once more on the start after it
+         * (cdnote_leave). With partitions and no button the system on
          * the disk mounts its own CD0, and ours would be in its way
          * (Mount: "Device 'CD0:' is already mounted") */
-        for (id = 0; id <= 6; id++)
-            if ((cds & (1 << id)) && (rmb || !stats.rommounted)) rom_cd(ExpansionBase, units[id], ncd++);
+        if (rmb || note || !stats.rommounted) rom_cds(ExpansionBase, rmb);
         stats.romstep = 5;
-        /* 3.2's AddBootNode leaves the node with ln_Type 0, ADNF_STARTPROC
-         * in bn_Flags and the partition's name in ln_Name, and strap passes
-         * it over; GVP's 4.15 (and strap's own floppy nodes) carry
-         * NT_BOOTNODE, no flags and the board's ConfigDev. Ours get the same
-         */
-        {
-            struct BootNode *bn;
-            Forbid();
-            for (bn = (struct BootNode *)ExpansionBase->MountList.lh_Head; bn->bn_Node.ln_Succ;
-                 bn = (struct BootNode *)bn->bn_Node.ln_Succ) {
-                struct DeviceNode *dn = (struct DeviceNode *)bn->bn_DeviceNode;
-                struct FileSysStartupMsg *f = dn && (ULONG)dn->dn_Startup > 0x1000 ? (struct FileSysStartupMsg *)BADDR(dn->dn_Startup) : NULL;
-                const UBYTE *nm = f ? (const UBYTE *)BADDR(f->fssm_Device) : NULL;
-                int k, same = nm && (nm[0] == 14 || nm[0] == 15);     /* MakeDosNode's copy counts the NUL */
-                for (k = 0; same && k < 14; k++) if (nm[1 + k] != gv_devname[k]) same = 0;
-                if (!same) continue;
-                bn->bn_Node.ln_Type = NT_BOOTNODE;
-                bn->bn_Node.ln_Name = (char *)cd;
-                bn->bn_Flags = 0;
-            }
-            Permit();
-        }
+        rom_fixnodes(ExpansionBase);
+        if (rom_cdmask || notep) late_hook();
         CloseLibrary((struct Library *)ExpansionBase);
     }
     romboot = 0;

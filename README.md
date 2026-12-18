@@ -9,7 +9,7 @@ on the disk: the ROM holds the boot code, the SCSI driver
 as it did from GVP's chip. None of it is GVP's code. The CD file system
 follows fboldog's for the M-Tec MasterCard; see [Credits](#credits).
 
-**Version 1.0.1.** It runs from an EPROM in a real A530 on an A500; see
+**Version 1.0.2.** It runs from an EPROM in a real A530 on an A500; see
 [Tested with](#tested-with) for what has and has not been tried.
 
 ## Features
@@ -137,7 +137,8 @@ as usual.
 
 With no partition on any hard disk, a bootable Amiga CD in a drive on the
 board boots by itself. With hard disks present, hold both mouse buttons at
-power-on and pick `CD0` in Kickstart's boot menu. Details are under
+power-on until Kickstart's boot menu shows, and pick `CD0` there (OS 3.2:
+this needs 1.0.2). Details are under
 [CD boot in detail](#cd-boot-in-detail).
 
 ### A BlueSCSI on Wi-Fi
@@ -309,6 +310,19 @@ of a system that mounts its own `CD0`:
   menu is called up. `CD0` is in its list of boot devices (boot priority -1,
   just below a hard disk partition's usual 0).
 
+The buttons are looked at twice: early, when the ROM mounts the drives, and
+again right before Kickstart's boot menu module runs, so holding them until
+the menu shows is enough (1.0.2; before, only the early look counted and
+was easy to miss).
+
+Kickstart 3.2's boot menu restarts the machine when Boot is clicked and
+takes up the picked device, by name, on the start after. The buttons are no
+longer held then, so the ROM leaves itself a note when it makes `CD0` for
+the menu: a resident tag that does nothing, kept by exec over the reset
+like any KickTag. The next start finds it, makes `CD0` once more and takes
+the note off exec's lists again. Up to 1.0.1 there was no note, and a
+`CD0` picked in the 3.2 menu booted the hard disk instead.
+
 With partitions and no buttons the ROM leaves the drive alone and the
 system's own `DEVS:DOSDrivers/CD0` mounts it as usual. (Up to 1.0b8 the ROM
 always made `CD0` for a bootable disc, and OS 3.2's Mount then complained
@@ -323,7 +337,10 @@ WinUAE's `uae-configuration cdimage0 ...`; `GVP cdonly`: boots an image
 from `tools/mkiso.py`). On a real A530 the same image booted from a
 BlueSCSI's CD drive (1.0b8) and, with no hard disk present, from a
 ZuluSCSI's on the external connector (1.0b13). Not yet with a real drive or
-the OS 3.2 CD.
+the OS 3.2 CD. The boot menu with a hard disk present (1.0.2): in WinUAE
+on Kickstart 3.2 (`GVP cdmenu`) and on a real A530 with three hard disk
+partitions and a BlueSCSI's CD drive, `CD0` picked in the menu boots the CD,
+and the start after it is a normal one again.
 
 ## The pace of asynchronous transfers
 
