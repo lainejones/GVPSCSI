@@ -9,7 +9,7 @@ on the disk: the ROM holds the boot code, the SCSI driver
 as it did from GVP's chip. None of it is GVP's code. The CD file system
 follows fboldog's for the M-Tec MasterCard; see [Credits](#credits).
 
-**Version 1.0.** It runs from an EPROM in a real A530 on an A500; see
+**Version 1.0.1.** It runs from an EPROM in a real A530 on an A500; see
 [Tested with](#tested-with) for what has and has not been tried.
 
 ## Features
@@ -175,7 +175,10 @@ PFS3) and from an EPROM in a real A530 on an A500, with two SCSI devices:
   PrismNet), reads 64 KB requests at about 1.9 MB/s and 256 KB ones at
   about 2.2 with PrismNet stopped
   (about as fast as GVP's 4.15, see `docs/benchmarks.md`), has booted from
-  a CD image with the ROM's built-in CD file system and changed discs.
+  a CD image with the ROM's built-in CD file system and changed discs
+  (1.0). With 1.0.1: odd-sized network packets arrive, and the new CD file
+  system passes its test with disc changes when loaded by `Mount`; a CD boot
+  was not repeated with it.
 - **ZuluSCSI** on the A530's external 25-pin connector, together with the
   BlueSCSI inside: a hard disk image mounted by the ROM from its RDB (reads,
   writes and 150,000 test commands compared), a CD image read through OS

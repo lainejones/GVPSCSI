@@ -1,0 +1,19 @@
+CD0:
+    FileSystem  = DH1:GVPbench/romcd
+    Device      = gvpscsi.device
+    Unit        = 3
+    Flags       = 0
+    Surfaces    = 1
+    BlocksPerTrack = 1
+    BlockSize   = 2048
+    Reserved    = 0
+    LowCyl      = 0
+    HighCyl     = 0
+    Buffers     = 5
+    BufMemType  = 1
+    StackSize   = 8192
+    Priority    = 10
+    GlobVec     = -1
+    DosType     = 0x43443031
+    Mount       = 1
+#

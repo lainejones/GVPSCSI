@@ -15,8 +15,10 @@
 - Tested in WinUAE: 352 reads of 4095 to 60000 bytes, odd and even lengths
   and addresses, compared (`test/exp/handread.c`, with a driver built to
   treat every unit as a network adapter), and the disk tests with the normal
-  build. WinUAE's DMA does not lose the odd byte, so the cure itself is not
-  yet proven on a real board.
+  build. WinUAE's DMA does not lose the odd byte, so the cure was proven on
+  the real board: on the A500, pings of 61, 63, 101, 255, 501, 1001 and 1471
+  bytes were answered 20 times of 20 each (101 bytes: about 1 in 10 before),
+  and a 500 KB file came back identical after a trip each way.
 - **The CD file system is now [romcdfs](https://github.com/lainejones/romcdfs) 1.0**,
   shared with fboldog's mtec-mastercard and based on its `cdfs.c`; it is a
   git submodule (`romcdfs/`, BSD-2-Clause) and replaces `dev/cdfs.h`. It
@@ -36,7 +38,12 @@
 - Tested in WinUAE (68030): `romcdfs/test/cdfstest` with three test discs,
   30 of 30 checks, disc changes included (1.0's file system: 27 of 30);
   three files copied from a 280 MB CD compared with the image; boot from a
-  CD; the disk tests as before. Not yet tried on a real board.
+  CD; the disk tests as before.
+- Tested on the A500 (A530, BlueSCSI): the same 30 checks with disc changes,
+  and three files copied from a 280 MB CD compared, with the file system
+  loaded by `Mount` (`test/exp/romcd`). The ROM starting it for a CD boot was
+  not tried on the real board with this version: the BlueSCSI there puts its
+  disc out at every restart.
 - Burn image `gvpscsi-27C256.bin`: checksum 00388CC4. 713 bytes of the ROM
   are free.
 
