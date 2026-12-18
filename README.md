@@ -12,6 +12,9 @@ follows fboldog's for the M-Tec MasterCard; see [Credits](#credits).
 **Version 1.0.2.** It runs from an EPROM in a real A530 on an A500; see
 [Tested with](#tested-with) for what has and has not been tried.
 
+**It needs Kickstart 2.04 or later.** A machine with Kickstart 1.3 does not
+start at all while this chip is fitted; see [Known issues](#known-issues).
+
 ## Features
 
 - **Drop-in replacement for GVP's ROM**: swap the chip and switch on. The
@@ -196,6 +199,14 @@ SCSI devices.
 
 ## Known issues
 
+- **Kickstart 1.3 hangs at power-on** with this chip fitted, even for a
+  floppy boot (WinUAE, A530, Kickstart 34.5: grey screen; GVP's 4.15 ROM
+  and an empty socket start there). The ROM's start-up block is laid out
+  one ROM byte per word (`DAC_BYTEWIDE`), and expansion.library 34's copy
+  loop for that layout runs on into the next routine and overwrites its
+  own stack before any of this ROM's code is called. The driver itself
+  wants 2.04 too (`CachePreDMA`, `MEMF_24BITDMA`). Keep GVP's chip for
+  1.3.
 - One overnight test with the BlueSCSI roaming all the time (30 to 100
   changes an hour, a benchmark looping on a disk, the network running)
   stopped after 67 minutes: 13 rounds without a failed command, then the
