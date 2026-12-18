@@ -1,5 +1,10 @@
 # Changes
 
+## After 1.0.1 (18.12.2026)
+
+- romcdfs 1.1 (was 1.0): it includes a system header itself. The ROM is
+  unchanged, byte for byte.
+
 ## 1.0.1 (17.12.2026)
 
 - **A network adapter on the bus lost most packets of an odd length.** The
