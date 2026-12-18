@@ -189,9 +189,9 @@ PFS3) and from an EPROM in a real A530 on an A500, with two SCSI devices:
   default on an A530, whose DMA is the limit at about 2.1 MB/s, so they stay
   off unless asked for.
 
-Not tested: a real CD-ROM drive (only CD images on a BlueSCSI and a
-ZuluSCSI), the AmigaOS 3.2 install CD itself, the A2000 HC+8 and the G-Force
-and Combo boards (the code handles them; nobody has run it there), other
+Not tested: the AmigaOS 3.2 install CD itself (the CD drives were a
+BlueSCSI's and a ZuluSCSI's), the A2000 HC+8 and the G-Force and Combo
+boards (the code handles them; nobody has run it there), other
 SCSI devices.
 
 ## Known issues
@@ -336,8 +336,8 @@ real 280 MB disc listed, files copied and compared, discs swapped with
 WinUAE's `uae-configuration cdimage0 ...`; `GVP cdonly`: boots an image
 from `tools/mkiso.py`). On a real A530 the same image booted from a
 BlueSCSI's CD drive (1.0b8) and, with no hard disk present, from a
-ZuluSCSI's on the external connector (1.0b13). Not yet with a real drive or
-the OS 3.2 CD. The boot menu with a hard disk present (1.0.2): in WinUAE
+ZuluSCSI's on the external connector (1.0b13). Not yet with the OS 3.2
+CD. The boot menu with a hard disk present (1.0.2): in WinUAE
 on Kickstart 3.2 (`GVP cdmenu`) and on a real A530 with three hard disk
 partitions and a BlueSCSI's CD drive, `CD0` picked in the menu boots the CD,
 and the start after it is a normal one again.
