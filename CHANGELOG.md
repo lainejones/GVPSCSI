@@ -17,7 +17,7 @@
   treat every unit as a network adapter), and the disk tests with the normal
   build. WinUAE's DMA does not lose the odd byte, so the cure itself is not
   yet proven on a real board.
-- **The CD file system is now [romcdfs](https://github.com/lainejones/romcdfs)**,
+- **The CD file system is now [romcdfs](https://github.com/lainejones/romcdfs) 1.0**,
   shared with fboldog's mtec-mastercard and based on its `cdfs.c`; it is a
   git submodule (`romcdfs/`, BSD-2-Clause) and replaces `dev/cdfs.h`. It
   cures three faults of 1.0, all with CDs read through the ROM's own file
